@@ -1,0 +1,55 @@
+# gbox
+
+Spawn and connect to **Google Colab** and **Kaggle** GPU/TPU boxes over **SSH** and **Superlogical Rex** with one command.
+
+## Quick Start
+
+```bash
+# Check local setup
+gbox doctor
+
+# Spawn a Colab T4 GPU box (SSH + Rex auto-configured)
+gbox up colab --gpu T4
+
+# Spawn a Kaggle T4 GPU box (private kernel + sshd + Rex + cloudflared or Tailscale)
+gbox up kaggle --gpu T4
+
+# Connect via standard SSH or Rex
+ssh <box-name>
+rex -S <box-name> ls
+gbox ssh <box-name>
+gbox rex <box-name> ls
+
+# List active boxes (optionally check live Rex reachability)
+gbox ls --check
+
+# Cleanly tear down a box (stops remote GPU + cleans ~/.ssh/config + removes Rex host)
+gbox stop <box-name>
+```
+
+## Optional: Enable Tailscale Mode
+
+By default (`--transport auto`):
+- **Colab** uses native `colab ssh --proxy-mode` + Rex over `ssh://<box>`.
+- **Kaggle** uses zero-secret `cloudflared` quick tunnel + Rex over `ssh://<box>`.
+
+If you set a reusable/ephemeral Tailscale auth key:
+```bash
+gbox config set tailscale_auth_key tskey-auth-...
+```
+Then `gbox` automatically enrolls:
+- **Rex's embedded `tsnet` node** (`https://<box>-rex.<your-tailnet>.ts.net`) on both Colab & Kaggle (zero root/TUN needed), with `ssh://<box>` as automatic fallback in `rex hosts`.
+- **Userspace Tailscale SSH** on Kaggle (`ssh <box>`).
+
+## Commands
+
+| Command | Description |
+| --- | --- |
+| `gbox up <colab\|kaggle> [name]` | Spawn box, bootstrap `sshd` + `rex`, update `~/.ssh/config` & `rex hosts` |
+| `gbox ls [--check]` | List managed boxes and optional live reachability |
+| `gbox ssh <name> [-- cmd]` | Open SSH shell or run a command on a box |
+| `gbox rex <name> [args...]` | Run `rex -S <name> ...` |
+| `gbox logs <name>` | View Kaggle kernel logs or Colab session status |
+| `gbox stop <name> \| --all` | Stop remote box and clean up local SSH + Rex entries |
+| `gbox config show\|set\|unset` | Manage defaults (`ssh_key`, `tailscale_auth_key`, `rex_channel`, etc.) |
+| `gbox doctor` | Verify `rex`, `colab`, `kaggle`, `cloudflared`, and SSH keys |
