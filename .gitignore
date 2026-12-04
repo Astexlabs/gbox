@@ -96,3 +96,9 @@ Desktop.ini
 .vscode/
 .idea/
 .zed/
+
+# === Node / Next.js (web/) ===
+node_modules/
+.next/
+*.tsbuildinfo
+.cursor/hooks/state/
