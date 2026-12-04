@@ -203,21 +203,24 @@ def spawn_kaggle(
     # Everything after push rolls back the Kaggle kernel + local SSH/Rex on failure
     try:
         status(f"Waiting for Kaggle kernel '{kernel_ref}' to boot and open tunnel...")
-        deadline = time.time() + boot_timeout
+        boot_start = time.time()
+        deadline = boot_start + boot_timeout
         markers: dict[str, str] = {}
         last_state = ""
         last_status_poll = 0.0
 
         while time.time() < deadline:
             now = time.time()
+            elapsed = int(now - boot_start)
+            elapsed_str = f"{elapsed // 60}m {elapsed % 60:02d}s / {boot_timeout // 60}m {boot_timeout % 60:02d}s"
             # Poll expensive `kaggle kernels status` only every ~16s; poll cheap ntfy every 2s
             if now - last_status_poll >= 16.0:
                 last_status_poll = now
                 st_proc = _run_kaggle(["kernels", "status", kernel_ref], check=False, timeout=25.0)
                 st_out = (st_proc.stdout + "\n" + st_proc.stderr).strip()
-                if st_out and st_out != last_state and "404 client error" not in st_out.lower():
-                    last_state = st_out
-                    status(f"Kaggle status: {st_out.splitlines()[-1]}")
+                if st_out and "404 client error" not in st_out.lower():
+                    last_state = st_out.splitlines()[-1]
+                    status(f"Kaggle status ({elapsed_str}): {last_state}")
 
                 lowered = st_out.lower()
                 if (
@@ -228,6 +231,8 @@ def spawn_kaggle(
                     logs_proc = _run_kaggle(["kernels", "logs", kernel_ref], check=False, timeout=30.0)
                     tail = redact_secrets((logs_proc.stdout or logs_proc.stderr or "")[-1200:])
                     raise KaggleError(f"Kaggle kernel '{kernel_ref}' ended unexpectedly: {st_out}\n--- Logs ---\n{tail}")
+            elif last_state:
+                status(f"Kaggle status ({elapsed_str}): {last_state}")
 
             payload = poll_ntfy_rendezvous(ntfy_topic, hmac_secret=hmac_secret, timeout=3.0)
             if payload and payload.get("ready"):

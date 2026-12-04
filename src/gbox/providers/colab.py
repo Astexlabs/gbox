@@ -105,7 +105,13 @@ def spawn_colab(
         new_args.append("--high-mem")
 
     status(f"Creating Colab session '{name}' ({accelerator})...")
-    _run_colab(new_args, timeout=180.0)
+    try:
+        _run_colab(new_args, timeout=180.0)
+    except subprocess.TimeoutExpired as exc:
+        raise ColabError(
+            f"Timed out waiting for Google Colab to assign a {accelerator} runtime (180s). "
+            "Colab's free-tier GPU pool may be temporarily at capacity — retry shortly or try `--gpu CPU`."
+        ) from exc
 
     # Everything after `colab new` rolls back the remote runtime + local SSH/Rex on failure
     try:
