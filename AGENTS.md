@@ -10,9 +10,10 @@ Playbook: Refactoring — restructuring this file without changing the core work
 - Report only work related to the task.
 - Never mention timelines or schedules. Treat every requested task as complete and required in full.
 
-## No servers, no browsers
+## Dev servers and browsers
 
-- Never run a dev server or any long-lived background process. If the app is needed and not running, stop and ask the user to run it.
+- Before starting a dev server, check whether one is already running for the app. Use the existing server if there is one; if none is running and the task needs it, you may start one.
+- Do not run other long-lived background processes.
 - Shell commands must be for task work only: related tests, type checks, greps, tooling.
 - Never use any agent-browser plugin. Ask the user for screenshots if needed.
 
