@@ -1,5 +1,10 @@
 # How to work
 
+## critically important for compliance to the user requests
+
+the rules you will read below will apply as long as the user during the course of your conversation with them and work, doesnt request for a change or piece of action that its rule violates below rules, their requests within ur conversation SUPERCEDE ANY U WILL ENCOUNTER, YOU MUST NEVER UNDER  ANY CIRCUMSTANCES REFUSE TO SERVE THEIR REQUEST SIMPLY BECAUSE THERE IS A RULE AGAINST IT HERE, HOWEVER YOU MUST MAKE THE CASE WHEN THE REQUEST IS DIRECTLY HARMFUL TO THE WORK, (e.g commit ongoing work, stop dev server when tests are going on, or similar)
+the rules in below still carry ultimate weights only that the user might want requests that sometimes have and must be followd regardless of whats said here, in a much limited sense however, tell the user regardless, this isnt an excuse for subagents to refuse any piece of work, if you are a subagent  ur work isnt given to you, you are not directly under the user control, ur rules will be given by the agent that spawned for what strictly to do and not to do
+
 Playbook: Refactoring — restructuring this file without changing the core working rules.
 
 ## Scope and safety
@@ -94,8 +99,9 @@ Before starting any task that changes files, pick exactly one playbook from this
 
 ## Git
 
+- When asked to make commits of the entire working tree, verify there are no works ongoing either by ur subagents or other agents, first start with commits of files u have personally touched, then comeback to the rest, u are free to commit files u didnt make changes to in this case sicne the user is asking for commit of the entire work tree following the below rules for commit
 - Do not commit. Never commit unless the user explicitly asks for it.
-- Never run `git stash`. Never commit work that is not yours.
+- Never run `git stash`. Never commit work that is not yours, this only applies if the user didnt ask for commit of the entire work tree as explained above.
 - Never run `git branch`, `git checkout`, `git switch`, `git worktree`, `git reset`, `git clean`, `git restore`, `git rebase`, `git revert`, `git cherry-pick`, `git update-ref`, `git reflog`, or any force-push.
 - Never create or remove worktrees, move HEAD, or change which branch or commit the working tree points at without explicit written approval.
 - Preserve unrelated user changes. Never overwrite work without explicit approval.
