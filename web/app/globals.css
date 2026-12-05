@@ -357,6 +357,33 @@ pre {
   color: #92948e;
 }
 
+.rex-link {
+  color: inherit;
+  text-decoration: none;
+  background: linear-gradient(90deg, #92948e 0%, #92948e 50%, #ff8a24 75%, #ffd34e 100%);
+  background-size: 200% 100%;
+  background-position: 0% 0%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  transition: background-position 300ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rex-link { transition: none; }
+}
+
+.rex-link:focus-visible {
+  outline: 2px solid #ffc542;
+  outline-offset: 3px;
+}
+
+@media (hover: hover) {
+  .rex-link:hover {
+    background-position: 100% 0%;
+  }
+}
+
 .hero .actions {
   gap: 10px;
   margin: 30px 0 0;
@@ -387,6 +414,26 @@ pre {
   align-items: center;
   justify-content: center;
   padding: 7%;
+}
+
+.laser-flow-container.desktop-laser {
+  position: absolute;
+  inset: 0;
+}
+
+.desktop-terminal {
+  position: relative;
+  top: clamp(20px, 4vh, 40px);
+  z-index: 1;
+  width: min(100%, 960px);
+  height: min(82%, 640px);
+  min-height: 540px;
+  border-radius: 14px;
+}
+
+.desktop-terminal .rex-window {
+  width: 100%;
+  height: 100%;
 }
 
 .rex-window {
@@ -749,7 +796,11 @@ pre {
 .section h2 { max-width: 650px; font-size: clamp(30px, 3vw, 46px); letter-spacing: -0.04em; }
 .section p { font-size: 17px; }
 .grid2 { max-width: 900px; margin-top: 55px; }
-.card { background: #1c1f1b; border-color: #ffffff0c; }
+.card { border-color: #ffffff0c; }
+.card.border-glow-card { background: var(--card-bg); border-radius: var(--border-radius); border-width: 0.5px; }
+.code-glow { max-width: 850px; }
+.code-glow .border-glow-inner { min-width: 0; overflow: visible; }
+.code-glow .workflow-code { width: 100%; }
 #workflow h2 {
   max-width: none;
   color: #7f877e;

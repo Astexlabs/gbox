@@ -3,7 +3,27 @@ import Image from "next/image";
 import DotGrid from "./DotGrid";
 import logo from "./gbox-logo.png";
 import Heatwave from "./Heatwave";
-import RexInstallerDemo from "./RexInstallerDemo";
+import DesktopHero from "./DesktopHero";
+import BorderGlow from "./BorderGlow";
+
+const glowSettings = {
+  edgeSensitivity: 72,
+  glowColor: "40 80 80",
+  borderRadius: 16,
+  glowRadius: 66,
+  glowIntensity: 0.7,
+  coneSpread: 16,
+  animated: true,
+  colors: ["#c084fc", "#f472b6", "#38bdf8"],
+};
+
+function GitHubIcon() {
+  return (
+    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+      <path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2.2c-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.71.08-.71 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.95.1-.74.4-1.25.73-1.54-2.56-.29-5.25-1.28-5.25-5.69 0-1.26.45-2.29 1.18-3.1-.12-.29-.51-1.46.11-3.05 0 0 .96-.31 3.16 1.18a11.02 11.02 0 0 1 5.75 0c2.2-1.49 3.16-1.18 3.16-1.18.62 1.59.23 2.76.11 3.05.74.81 1.18 1.84 1.18 3.1 0 4.42-2.69 5.4-5.26 5.69.41.36.78 1.06.78 2.13v3.22c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z" />
+    </svg>
+  );
+}
 
 function SectionGrid() {
   return (
@@ -61,15 +81,15 @@ export default function Page() {
               <span>
                 Notebook GPUs
                 <br />
-                over SSH and Rex.
+                over SSH and <a className="rex-link" href="https://www.superlogical.com/rex" target="_blank" rel="noopener noreferrer">Rex</a>.
               </span>
             </h1>
             <div className="actions">
               <a className="button primary" href="#download">
                 <span aria-hidden="true">↓</span> Quick start
               </a>
-              <a className="button secondary" href="#commands">
-                Commands
+              <a className="button secondary" href="https://github.com/astexlabs/gbox" target="_blank" rel="noopener noreferrer">
+                <GitHubIcon /> GitHub
               </a>
             </div>
             <ul
@@ -79,12 +99,7 @@ export default function Page() {
               Your Colab Pro &amp; Kaggle runtimes
             </ul>
           </div>
-          <div
-            className="hero-desktop"
-            aria-label="Example gbox terminal session"
-          >
-            <RexInstallerDemo />
-          </div>
+          <DesktopHero />
         </section>
 
         <section className="section">
@@ -104,21 +119,21 @@ export default function Page() {
             the connection for each provider and handles fallbacks when needed.
           </p>
           <div className="grid2">
-            <div className="card">
+            <BorderGlow {...glowSettings} className="card" backgroundColor="#1c1f1b">
               <h3>Transport per provider</h3>
               <p>
                 Colab uses native proxy mode. Kaggle uses a zero-secret
                 cloudflared tunnel. Add a Tailscale auth key and both get a
                 tailnet path with SSH fallback.
               </p>
-            </div>
-            <div className="card">
+            </BorderGlow>
+            <BorderGlow {...glowSettings} className="card" backgroundColor="#1c1f1b">
               <h3>Local state that cleans up</h3>
               <p>
                 Box records, SSH blocks, known hosts, and Rex hosts update on up
                 and are removed on stop. No orphaned entries.
               </p>
-            </div>
+            </BorderGlow>
           </div>
         </section>
 
@@ -130,6 +145,7 @@ export default function Page() {
             check its status, connect over SSH, and clean up when they&apos;re
             done.
           </p>
+          <BorderGlow {...glowSettings} className="code-glow" backgroundColor="#191b19">
           <pre className="workflow-code" id="commands">
             <code>
               <span className="code-line">
@@ -167,6 +183,7 @@ export default function Page() {
               </span>
             </code>
           </pre>
+          </BorderGlow>
         </section>
 
         <section className="section">
@@ -247,6 +264,7 @@ export default function Page() {
           <SectionGrid />
           <h2>Start Colab Pro or Kaggle sessions.</h2>
           <p>Check prerequisites, boot one box, stop it when done.</p>
+          <BorderGlow {...glowSettings} className="code-glow" backgroundColor="#191b19">
           <pre className="workflow-code">
             <code>
               <span className="code-line">
@@ -270,6 +288,7 @@ export default function Page() {
               </span>
             </code>
           </pre>
+          </BorderGlow>
         </section>
 
         <footer className="footer">
@@ -281,8 +300,8 @@ export default function Page() {
               <span>Get started with gbox</span>
             </div>
             <div className="footer-actions">
-              <a className="button secondary" href="#commands">
-                Commands
+              <a className="button secondary" href="https://github.com/astexlabs/gbox" target="_blank" rel="noopener noreferrer">
+                <GitHubIcon /> GitHub
               </a>
               <a className="button primary" href="#download">
                 <span aria-hidden="true">↓</span> Quick start
