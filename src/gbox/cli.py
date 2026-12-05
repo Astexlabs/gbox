@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from sys import float_info
 from typing import Annotated, Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
@@ -27,6 +31,7 @@ from gbox.config import (
     redact_secrets,
     remove_box,
     save_config,
+    short_name,
     upsert_box,
     validate_box_name,
     validate_rex_channel,
@@ -36,13 +41,16 @@ from gbox.providers.colab import (
     VALID_COLAB_GPUS,
     ColabError,
     require_colab_binary,
+    resolve_colab_accelerator,
     spawn_colab,
     stop_colab,
 )
 from gbox.providers.kaggle import (
+    VALID_KAGGLE_GPUS,
     KaggleError,
     detect_kaggle_username,
     fetch_kaggle_logs,
+    resolve_kaggle_accelerator,
     spawn_kaggle,
     stop_kaggle,
 )
@@ -55,11 +63,15 @@ from gbox.rex_client import (
     rex_version,
     run_rex,
 )
+from gbox.ssh_config import validate_hostname
+
+MAX_IDLE_MINS = 1440
 
 app = typer.Typer(
     name="gbox",
     help="Spawn and connect to Google Colab & Kaggle GPU/TPU boxes via SSH and Superlogical Rex.",
     no_args_is_help=True,
+    context_settings={"help_option_names": ["-h", "--help"]},
     rich_markup_mode="rich",
 )
 config_app = typer.Typer(help="View and update gbox defaults.", no_args_is_help=True)
@@ -67,9 +79,18 @@ app.add_typer(config_app, name="config")
 
 console = Console()
 err_console = Console(stderr=True)
+_ANSI_CTRL_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|[\x00-\x1f\x7f]")
 
 
-def _format_age(iso_ts: str) -> str:
+def _safe_cell(value: object) -> str:
+    """Strip terminal escape/control sequences and escape Rich markup for table cells."""
+    cleaned = _ANSI_CTRL_RE.sub("", str(value))
+    return escape(cleaned)
+
+
+def _format_age(iso_ts: object) -> str:
+    if not isinstance(iso_ts, str):
+        return "?"
     try:
         dt = datetime.fromisoformat(iso_ts)
         delta = datetime.now(timezone.utc) - dt.astimezone(timezone.utc)
@@ -79,8 +100,24 @@ def _format_age(iso_ts: str) -> str:
         if secs < 3600:
             return f"{secs // 60}m"
         return f"{secs // 3600}h {(secs % 3600) // 60}m"
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         return "?"
+
+
+def _version_callback(show: bool) -> None:
+    if show:
+        version()
+        raise typer.Exit()
+
+
+@app.callback()
+def main(
+    show_version: Annotated[
+        bool,
+        typer.Option("--version", "-V", callback=_version_callback, is_eager=True, help="Print gbox version"),
+    ] = False,
+) -> None:
+    pass
 
 
 @app.command()
@@ -101,7 +138,7 @@ def up(
         typer.Option(
             "--gpu",
             "-g",
-            help="GPU type (Colab: T4/L4/A100/H100; Kaggle: T4/P100; or CPU)",
+            help="GPU type (Colab: T4/L4/G4/A100/H100; Kaggle: T4/T4X2/P100; or CPU)",
         ),
     ] = None,
     tpu: Annotated[
@@ -152,33 +189,41 @@ def up(
         err_console.print(f"[red]Unknown provider '{provider}'. Use 'colab' or 'kaggle'.[/red]")
         raise typer.Exit(1)
 
-    if gpu and tpu:
-        err_console.print("[red]Specify either --gpu or --tpu, not both.[/red]")
-        raise typer.Exit(1)
-
-    if prov == "colab" and (hours is not None or idle_mins is not None or timeout is not None):
-        err_console.print("[yellow]Note: --hours, --idle-mins, and --timeout apply to Kaggle only.[/yellow]")
-
     cfg = load_config()
-    eff_transport = (transport or cfg.default_transport or "auto").strip().lower()
-    if eff_transport not in VALID_TRANSPORTS:
-        err_console.print(
-            f"[red]Invalid transport '{eff_transport}'. Choose from: {', '.join(sorted(VALID_TRANSPORTS))}.[/red]"
-        )
-        raise typer.Exit(1)
-
-    if prov == "kaggle" and eff_transport == "tailscale":
-        err_console.print(
-            "[yellow]Warning: Kaggle stores private kernel source on Kaggle's servers. "
-            "Use a single-use ephemeral Tailscale key, or omit --transport to use zero-secret cloudflared.[/yellow]"
-        )
-
-    if not gpu and not tpu:
+    if gpu is None and tpu is None:
         gpu = cfg.default_colab_gpu if prov == "colab" else cfg.default_kaggle_gpu
 
     try:
+        eff_transport = ((cfg.default_transport or "auto") if transport is None else transport).strip().lower()
+        transports = VALID_TRANSPORTS - {"colab"} if prov == "kaggle" else VALID_TRANSPORTS
+        if eff_transport not in transports:
+            raise ValueError(f"Invalid --transport for {prov}. Choose from: {', '.join(sorted(transports))}.")
+
+        eff_idle = cfg.default_kaggle_idle_mins if idle_mins is None else idle_mins
+        eff_hours = 8.0 if hours is None else hours
+        eff_timeout = 300 if timeout is None else timeout
+        if not math.isfinite(eff_hours * 3600) or eff_hours <= 0:
+            raise ValueError("--hours must be > 0 and representable in seconds.")
+        if (idle_mins is not None or prov == "kaggle") and not 0 <= eff_idle <= MAX_IDLE_MINS:
+            raise ValueError(f"--idle-mins must be between 0 and {MAX_IDLE_MINS}.")
+        if not 0 < eff_timeout <= float_info.max:
+            raise ValueError("--timeout must be > 0 and representable in seconds.")
+
+        if prov == "colab":
+            resolve_colab_accelerator(gpu, tpu)
+        else:
+            resolve_kaggle_accelerator(gpu, tpu)
+
         acc_for_name = tpu or gpu or "cpu"
-        box_name = validate_box_name(name) if name else generate_box_name(prov, acc_for_name)
+        box_name = validate_box_name(name) if name is not None else generate_box_name(prov, acc_for_name)
+
+        if prov == "colab" and (hours is not None or idle_mins is not None or timeout is not None):
+            err_console.print("[yellow]Note: --hours, --idle-mins, and --timeout apply to Kaggle only.[/yellow]")
+        if prov == "kaggle" and eff_transport == "tailscale":
+            err_console.print(
+                "[yellow]Warning: Kaggle stores private kernel source on Kaggle's servers. "
+                "Use a single-use ephemeral Tailscale key, or omit --transport to use zero-secret cloudflared.[/yellow]"
+            )
 
         existing = load_boxes()
         if box_name in existing:
@@ -204,9 +249,6 @@ def up(
                     on_status=_update,
                 )
             else:
-                eff_idle = cfg.default_kaggle_idle_mins if idle_mins is None else idle_mins
-                eff_hours = 8.0 if hours is None else hours
-                eff_timeout = 300 if timeout is None else timeout
                 record = spawn_kaggle(
                     name=box_name,
                     cfg=cfg,
@@ -223,23 +265,33 @@ def up(
         ColabError,
         KaggleError,
         RexError,
-        FileNotFoundError,
         ValueError,
         subprocess.SubprocessError,
         OSError,
     ) as exc:
-        err_console.print(f"[bold red]Error:[/bold red] {redact_secrets(str(exc))}")
+        _print_error(exc)
         raise typer.Exit(1)
 
-    upsert_box(record)
-
-    if open_rex and record.rex_enabled and find_rex_binary():
+    try:
+        upsert_box(record)
+    except OSError as exc:
+        _print_error(f"Could not save box state: {exc}")
         try:
-            run_rex(["-S", record.name, "new", "work"], check=False, timeout=15.0)
-            if shutil.which("open"):
-                subprocess.run(["open", "-a", "Rex"], check=False, timeout=5.0)
-        except RexError:
-            pass
+            _, stopped, detail = _stop_one(record)
+        except (ColabError, KaggleError, RexError, OSError, subprocess.SubprocessError) as cleanup_exc:
+            stopped, detail = False, str(cleanup_exc)
+        if not stopped:
+            _print_error(f"Could not roll back box {short_name(record.name)!r}: {detail}")
+        raise typer.Exit(1)
+
+    if open_rex and record.rex_enabled:
+        try:
+            if find_rex_binary():
+                run_rex(["-S", record.name, "new", "work"], check=False, timeout=15.0)
+                if shutil.which("open"):
+                    subprocess.run(["open", "-a", "Rex"], check=False, timeout=5.0)
+        except (RexError, subprocess.SubprocessError, OSError) as exc:
+            err_console.print(f"[yellow]Warning:[/yellow] Could not open Rex: {escape(redact_secrets(str(exc)))}")
 
     lines = [
         f"[bold green]Box ready:[/bold green] [bold]{record.name}[/bold] ({record.provider} · {record.accelerator} · {record.transport})",
@@ -280,7 +332,7 @@ def list_boxes(
     """List all gbox-managed Colab and Kaggle boxes."""
     boxes = load_boxes()
     if json_out:
-        console.print(json.dumps([rec.to_dict() for rec in boxes.values()], indent=2))
+        typer.echo(json.dumps([rec.to_dict() for rec in boxes.values()], indent=2, allow_nan=False))
         return
 
     if not boxes:
@@ -313,12 +365,12 @@ def list_boxes(
 
     for rec in boxes.values():
         row = [
-            rec.name,
-            rec.provider,
-            rec.accelerator,
-            rec.transport,
-            f"ssh {rec.ssh_host}",
-            ", ".join(rec.rex_endpoints) if rec.rex_enabled else "[dim]disabled[/dim]",
+            _safe_cell(rec.name),
+            _safe_cell(rec.provider),
+            _safe_cell(rec.accelerator),
+            _safe_cell(rec.transport),
+            f"ssh {_safe_cell(rec.ssh_host)}",
+            ", ".join(_safe_cell(ep) for ep in rec.rex_endpoints) if rec.rex_enabled else "[dim]disabled[/dim]",
             _format_age(rec.created_at),
         ]
         if check:
@@ -328,7 +380,7 @@ def list_boxes(
                 if st.lower() in {"reachable", "ok", "online"}
                 else ("yellow" if st == "-" else "red")
             )
-            row.append(f"[{color}]{st}[/{color}]")
+            row.append(f"[{color}]{_safe_cell(st)}[/{color}]")
         table.add_row(*row)
 
     console.print(table)
@@ -340,16 +392,20 @@ def ssh(
     name: Annotated[str, typer.Argument(help="Box name")],
 ) -> None:
     """Open an interactive SSH session (or run a remote command) on a box."""
-    if name.startswith("-"):
-        err_console.print(f"[red]Invalid box name '{name}'.[/red]")
-        raise typer.Exit(1)
+    _require_lookup_name(name)
     boxes = load_boxes()
     rec = boxes.get(name)
     if not rec:
-        err_console.print(f"[yellow]Note: '{name}' is not in gbox state; connecting via ssh directly.[/yellow]")
+        err_console.print(
+            f"[yellow]Note: {escape(repr(short_name(name)))} is not in gbox state. Connecting via ssh directly.[/yellow]"
+        )
     host = rec.ssh_host if rec else name
     cmd = ["ssh", "--", host, *ctx.args]
-    os.execvp("ssh", cmd)
+    try:
+        os.execvp("ssh", cmd)
+    except OSError as exc:
+        _print_error(f"Could not run ssh: {exc}")
+        raise typer.Exit(1)
 
 
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
@@ -358,9 +414,7 @@ def rex(
     name: Annotated[str, typer.Argument(help="Box name (Rex host label)")],
 ) -> None:
     """Run a Superlogical Rex CLI command against a box (defaults to `ls`)."""
-    if name.startswith("-"):
-        err_console.print(f"[red]Invalid box name '{name}'.[/red]")
-        raise typer.Exit(1)
+    _require_lookup_name(name)
     try:
         rex_bin = require_rex_binary()
     except RexError as exc:
@@ -381,6 +435,19 @@ def _stop_one(rec: BoxRecord) -> tuple[BoxRecord, bool, str]:
     return rec, ok, detail
 
 
+def _print_error(message: object) -> None:
+    err_console.print(f"[bold red]Error:[/bold red] {escape(redact_secrets(str(message)))}")
+
+
+def _require_lookup_name(name: str) -> None:
+    if not name.strip():
+        _print_error("Box name cannot be empty.")
+        raise typer.Exit(1)
+    if name.startswith("-") or "\x00" in name:
+        _print_error(f"Invalid box name {short_name(name)!r}.")
+        raise typer.Exit(1)
+
+
 @app.command()
 def stop(
     name: Annotated[Optional[str], typer.Argument(help="Box name to stop")] = None,
@@ -394,11 +461,12 @@ def stop(
     boxes = load_boxes()
     if all_boxes:
         targets = list(boxes.values())
-    elif name:
+    elif name is not None:
+        _require_lookup_name(name)
         rec = boxes.get(name)
         if not rec:
             err_console.print(
-                f"[red]No managed box named '{name}'. Run `gbox ls` to see active boxes.[/red]"
+                f"[red]No managed box named {escape(repr(short_name(name)))}. Run `gbox ls` to see active boxes.[/red]"
             )
             raise typer.Exit(1)
         targets = [rec]
@@ -416,19 +484,20 @@ def stop(
             results = list(pool.map(_stop_one, targets))
 
     for rec, remote_ok, detail in results:
+        name_display = escape(short_name(rec.name))
         if remote_ok or force:
             remove_box(rec.name)
             if remote_ok:
-                console.print(f"[green]Stopped and cleaned up '{rec.name}'.[/green]")
+                console.print(f"[green]Stopped and cleaned up '{name_display}'.[/green]")
             else:
                 console.print(
-                    f"[yellow]Force-removed '{rec.name}' locally (remote stop warning: {detail}).[/yellow]"
+                    f"[yellow]Force-removed '{name_display}' locally (remote stop warning: {detail}).[/yellow]"
                 )
         else:
             had_error = True
             err_console.print(
-                f"[red]Remote stop failed for '{rec.name}': {detail}[/red]\n"
-                f"  Kept local record so you can retry with `gbox stop {rec.name}` or `gbox stop --force {rec.name}`."
+                f"[red]Remote stop failed for '{name_display}': {detail}[/red]\n"
+                f"  Kept local record. Retry with `gbox stop {name_display}` or `gbox stop --force {name_display}`."
             )
 
     if had_error:
@@ -461,9 +530,9 @@ def prune(
     stale: list[BoxRecord] = []
     for rec, ok, _err in checks:
         if ok:
-            console.print(f"[green]Reachable:[/green]   {rec.name} ({rec.provider})")
+            console.print(f"[green]Reachable:[/green]   {escape(short_name(rec.name))} ({rec.provider})")
         else:
-            console.print(f"[yellow]Unreachable:[/yellow] {rec.name} ({rec.provider})")
+            console.print(f"[yellow]Unreachable:[/yellow] {escape(short_name(rec.name))} ({rec.provider})")
             stale.append(rec)
 
     if not stale:
@@ -483,7 +552,7 @@ def prune(
 
     for rec, _ok, _detail in results:
         remove_box(rec.name)
-        console.print(f"[yellow]Pruned '{rec.name}'.[/yellow]")
+        console.print(f"[yellow]Pruned '{escape(short_name(rec.name))}'.[/yellow]")
 
 
 @app.command()
@@ -491,10 +560,11 @@ def logs(
     name: Annotated[str, typer.Argument(help="Box name")],
 ) -> None:
     """Print execution logs for a Kaggle box (or session info for Colab)."""
+    _require_lookup_name(name)
     boxes = load_boxes()
     rec = boxes.get(name)
     if not rec:
-        err_console.print(f"[red]No managed box named '{name}'.[/red]")
+        _print_error(f"No managed box named {short_name(name)!r}.")
         raise typer.Exit(1)
 
     if rec.provider == "kaggle":
@@ -529,11 +599,11 @@ def config_show() -> None:
     for key in GboxConfig.__dataclass_fields__:
         val = getattr(cfg, key)
         if key == "tailscale_auth_key" and val:
-            display = f"tskey-...{val[-4:]}" if len(val) > 8 else "***"
+            display = _safe_cell(f"tskey-...{val[-4:]}" if len(val) > 8 else "***")
         elif val == "" or val is None:
             display = "[dim](unset)[/dim]"
         else:
-            display = str(val)
+            display = _safe_cell(val)
         table.add_row(key, display)
 
     console.print(table)
@@ -552,38 +622,44 @@ def config_set(
 
     cfg = load_config()
     current = getattr(cfg, key)
-    if isinstance(current, int):
-        try:
-            typed_val: object = int(value)
-        except ValueError:
-            err_console.print(f"[red]Key '{key}' expects an integer, got '{value}'.[/red]")
-            raise typer.Exit(1)
-        if key == "default_kaggle_idle_mins" and typed_val < 0:  # type: ignore[operator]
-            err_console.print("[red]default_kaggle_idle_mins must be >= 0.[/red]")
-            raise typer.Exit(1)
-    else:
-        typed_val = value.strip()
-        if key == "default_transport" and typed_val not in VALID_TRANSPORTS:
-            err_console.print(
-                f"[red]Invalid default_transport '{typed_val}'. Choose from: {', '.join(sorted(VALID_TRANSPORTS))}.[/red]"
-            )
-            raise typer.Exit(1)
-        if key == "default_colab_gpu" and typed_val.upper() not in (VALID_COLAB_GPUS | {"CPU"}):
-            err_console.print(
-                f"[red]Invalid default_colab_gpu '{typed_val}'. Choose from: CPU, {', '.join(sorted(VALID_COLAB_GPUS))}.[/red]"
-            )
-            raise typer.Exit(1)
-        if key == "rex_channel":
+    try:
+        if isinstance(current, int):
             try:
-                typed_val = validate_rex_channel(str(typed_val))
-            except ValueError as exc:
-                err_console.print(f"[red]{exc}[/red]")
-                raise typer.Exit(1)
+                typed_val: str | int = int(value)
+            except ValueError:
+                raise ValueError(f"{key} expects an integer.") from None
+            if not 0 <= typed_val <= MAX_IDLE_MINS:
+                raise ValueError(f"{key} must be between 0 and {MAX_IDLE_MINS}.")
+        else:
+            typed_val = value.strip()
+            if key == "default_transport" and typed_val not in VALID_TRANSPORTS:
+                raise ValueError(f"Invalid {key}. Choose from: {', '.join(sorted(VALID_TRANSPORTS))}.")
+            if key == "default_colab_gpu" and typed_val.upper() not in (VALID_COLAB_GPUS | {"CPU"}):
+                raise ValueError(f"Invalid {key}. Choose from: CPU, {', '.join(sorted(VALID_COLAB_GPUS))}.")
+            if key == "default_kaggle_gpu" and typed_val.upper() not in VALID_KAGGLE_GPUS:
+                raise ValueError(f"Invalid {key}. Choose from: {', '.join(sorted(VALID_KAGGLE_GPUS))}.")
+            if key == "tailscale_auth_key" and not re.fullmatch(r"tskey-[A-Za-z0-9_-]+", value):
+                raise ValueError("tailscale_auth_key must start with tskey- and contain no whitespace or control characters.")
+            if key == "tailnet_domain":
+                try:
+                    typed_val = validate_hostname(value)
+                    if typed_val != value.removesuffix("."):
+                        raise ValueError
+                except ValueError:
+                    raise ValueError("tailnet_domain must be a DNS hostname without whitespace.") from None
+            if key == "rex_channel":
+                typed_val = validate_rex_channel(typed_val)
+    except ValueError as exc:
+        _print_error(exc)
+        raise typer.Exit(1)
 
     setattr(cfg, key, typed_val)
-    save_config(cfg)
-    shown = "***" if "key" in key and "ssh" not in key else str(typed_val)
-    console.print(f"[green]Set {key} = {shown}[/green]")
+    _save_config_or_exit(cfg)
+    if key == "ssh_key" and typed_val == "":
+        console.print("[green]Reset ssh_key to auto-detection.[/green]")
+    else:
+        shown = "***" if key == "tailscale_auth_key" else escape(str(typed_val))
+        console.print(f"[green]Set {key} = {shown}[/green]")
 
 
 @config_app.command("unset")
@@ -598,8 +674,18 @@ def config_unset(
     cfg = load_config()
     default_val = getattr(GboxConfig(), key)
     setattr(cfg, key, default_val)
-    save_config(cfg)
+    _save_config_or_exit(cfg)
     console.print(f"[green]Reset {key} to default ({default_val!r})[/green]")
+
+
+def _save_config_or_exit(cfg: GboxConfig) -> None:
+    try:
+        if os.environ.get("HOME") == "":
+            raise OSError("HOME is empty.")
+        save_config(cfg)
+    except OSError as exc:
+        _print_error(f"Could not save config: {exc}")
+        raise typer.Exit(1)
 
 
 def _query_colab_usage() -> tuple[list[tuple[str, str]], str | None]:
@@ -766,9 +852,9 @@ def doctor() -> None:
 
     try:
         pub = cfg.resolved_ssh_pubkey()
-        table.add_row("SSH Key", "[green]OK[/green]", str(pub))
+        table.add_row("SSH Key", "[green]OK[/green]", _safe_cell(pub))
     except FileNotFoundError as exc:
-        table.add_row("SSH Key", "[red]MISSING[/red]", str(exc))
+        table.add_row("SSH Key", "[red]MISSING[/red]", _safe_cell(exc))
 
     ts_key = cfg.effective_tailscale_auth_key()
     table.add_row(

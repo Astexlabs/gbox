@@ -60,6 +60,13 @@ def test_redact_secrets_strips_tailscale_keys() -> None:
     assert "tskey-[REDACTED]" in redacted
 
 
+def test_redact_secrets_preserves_instructional_placeholder() -> None:
+    instruction = "Run `gbox config set tailscale_auth_key tskey-auth-...`."
+    assert redact_secrets(f"{instruction} Actual key: tskey-abcd1234") == (
+        f"{instruction} Actual key: tskey-[REDACTED]"
+    )
+
+
 def test_validate_rex_channel_blocks_injection() -> None:
     assert validate_rex_channel("preview") == "preview"
     with pytest.raises(ValueError):
