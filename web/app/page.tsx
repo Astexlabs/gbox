@@ -3,6 +3,7 @@ import Image from "next/image";
 import DotGrid from "./DotGrid";
 import logo from "./gbox-logo.png";
 import Heatwave from "./Heatwave";
+import RexInstallerDemo from "./RexInstallerDemo";
 
 function SectionGrid() {
   return (
@@ -82,48 +83,7 @@ export default function Page() {
             className="hero-desktop"
             aria-label="Example gbox terminal session"
           >
-            <div className="terminal">
-              <div className="terminal-bar">
-                <div className="traffic">
-                  <i />
-                  <i />
-                  <i />
-                </div>
-                <span className="terminal-session">▣ &nbsp; workspace</span>
-                <span className="terminal-tab">
-                  <Image className="tab-icon" src={logo} alt="" sizes="20px" />{" "}
-                  &nbsp; gbox <span className="dim">~</span>
-                </span>
-                <span className="terminal-controls" aria-hidden="true">
-                  ◎ &nbsp; ⌘ &nbsp; +
-                </span>
-              </div>
-              <div className="terminal-body">
-                <div className="terminal-main">
-                  <p>
-                    <span className="terminal-user">you</span>@localhost{" "}
-                    <span className="terminal-prompt">~ ❯</span> gbox{" "}
-                    <span className="cyan">up kaggle --gpu T4</span>
-                  </p>
-                  <p className="cyan">⠋ Starting Kaggle box...</p>
-                  <p className="cyan"> Waiting for the runtime to be ready</p>
-                </div>
-                <div className="terminal-side">
-                  <p>
-                    <span className="terminal-user">you</span>@localhost{" "}
-                    <span className="terminal-prompt">~ ❯</span> gbox{" "}
-                    <span className="cyan">up colab --gpu T4</span>
-                  </p>
-                  <p className="cyan">Creating Colab session...</p>
-                  <p className="cyan">Testing native Colab SSH...</p>
-                  <p>
-                    <span className="terminal-user">you</span>@localhost{" "}
-                    <span className="terminal-prompt">~ ❯</span>{" "}
-                    <span className="cursor"> </span>
-                  </p>
-                </div>
-              </div>
-            </div>
+            <RexInstallerDemo />
           </div>
         </section>
 
