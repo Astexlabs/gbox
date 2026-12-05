@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
+import math
 import os
 import re
 import secrets
 import stat
-import time
+import sys
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +23,8 @@ BOXES_FILE = CONFIG_DIR / "boxes.json"
 
 VALID_TRANSPORTS = {"auto", "tailscale", "cloudflared", "colab"}
 REX_CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
-TSKEY_RE = re.compile(r"tskey-[A-Za-z0-9_-]+")
+TSKEY_RE = re.compile(r"tskey-(?!auth-\.\.\.)[A-Za-z0-9_-]{8,}")
+BOX_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", re.IGNORECASE | re.ASCII)
 
 
 def redact_secrets(text: str) -> str:
@@ -30,6 +33,8 @@ def redact_secrets(text: str) -> str:
 
 
 def validate_rex_channel(channel: str) -> str:
+    if not isinstance(channel, str):
+        raise ValueError("rex_channel must be a string.")
     cleaned = channel.strip()
     if not REX_CHANNEL_RE.match(cleaned):
         raise ValueError(
@@ -113,29 +118,54 @@ class BoxRecord:
     max_hours: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if isinstance(self.max_hours, float) and not math.isfinite(self.max_hours):
+            data["max_hours"] = 0.0
+        return data
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> BoxRecord:
+    def from_dict(cls, data: object) -> BoxRecord:
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
         valid = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
         rec = cls(**valid)
-        # Defend against leading-dash injection from tampered state files
+        for field_name in (
+            "name", "provider", "accelerator", "transport", "ssh_host", "created_at",
+            "colab_session", "kaggle_kernel_ref", "tunnel_hostname", "tailscale_hostname",
+            "rex_tailscale_url",
+        ):
+            value = getattr(rec, field_name)
+            if not isinstance(value, str) or "\x00" in value:
+                raise ValueError(f"{field_name} must be a string without NUL characters")
+        if not rec.name.strip() or not rec.ssh_host.strip():
+            raise ValueError("name and ssh_host must be nonempty")
         for field_name in ("name", "ssh_host", "colab_session", "kaggle_kernel_ref"):
-            val = getattr(rec, field_name)
-            if isinstance(val, str) and val.startswith("-"):
-                raise ValueError(f"Unsafe leading-dash value in BoxRecord.{field_name}: {val!r}")
+            if getattr(rec, field_name).startswith("-"):
+                raise ValueError(f"unsafe leading dash in {field_name}")
+        if not isinstance(rec.rex_endpoints, list) or not all(
+            isinstance(endpoint, str) for endpoint in rec.rex_endpoints
+        ):
+            raise ValueError("rex_endpoints must be a list of strings")
+        if type(rec.rex_enabled) is not bool or type(rec.idle_mins) is not int:
+            raise ValueError("rex_enabled must be a boolean and idle_mins must be an integer")
+        if type(rec.max_hours) not in (int, float):
+            raise ValueError("max_hours must be a number")
         return rec
 
 
 def _atomic_write_json(path: Path, payload: Any, mode: int = 0o600) -> None:
     """Write JSON atomically with 0600 permissions from creation (no world-readable window)."""
+    _atomic_write(path, (json.dumps(payload, indent=2) + "\n").encode("utf-8"), mode)
+
+
+def _atomic_write(path: Path, contents: bytes, mode: int = 0o600) -> None:
     target = path.resolve() if path.is_symlink() else path
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_name(f".{target.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
     fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps(payload, indent=2) + "\n")
+        with os.fdopen(fd, "wb") as f:
+            f.write(contents)
         os.replace(tmp, target)
     except BaseException:
         if tmp.exists():
@@ -143,9 +173,41 @@ def _atomic_write_json(path: Path, payload: Any, mode: int = 0o600) -> None:
         raise
 
 
+def _warn(path: Path, message: str) -> None:
+    print(f"Warning: {path.name}: {message}", file=sys.stderr)
+
+
+def _backup_corrupt_file(path: Path, contents: bytes) -> None:
+    digest = hashlib.sha256(contents).hexdigest()[:16]
+    backup = path.with_suffix(f".corrupt.{digest}")
+    try:
+        if not backup.exists():
+            _atomic_write(backup, contents)
+            _warn(path, f"backed up invalid data to {backup.name}.")
+    except OSError as exc:
+        _warn(path, f"could not back up invalid data: {exc}")
+
+
+def _read_json_object(path: Path) -> tuple[dict[str, Any], bytes] | None:
+    try:
+        contents = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        _warn(path, f"could not read file: {exc}")
+        return None
+    try:
+        raw = json.loads(contents.decode("utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("expected a JSON object")
+    except (ValueError, RecursionError):
+        _warn(path, "invalid data, expected a JSON object.")
+        _backup_corrupt_file(path, contents)
+        return None
+    return raw, contents
+
+
 def load_config(config_file: Path = CONFIG_FILE) -> GboxConfig:
-    if not config_file.exists():
-        return GboxConfig()
     # Tighten permissions if file was left world/group-readable
     try:
         st = config_file.stat()
@@ -153,13 +215,29 @@ def load_config(config_file: Path = CONFIG_FILE) -> GboxConfig:
             os.chmod(config_file, 0o600)
     except OSError:
         pass
-    try:
-        raw = json.loads(config_file.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return GboxConfig()
-    valid = {k: v for k, v in raw.items() if k in GboxConfig.__dataclass_fields__}
-    cfg = GboxConfig(**valid)
-    cfg.rex_channel = validate_rex_channel(cfg.rex_channel)
+    cfg = GboxConfig()
+    loaded = _read_json_object(config_file)
+    if loaded is None:
+        return cfg
+    raw, contents = loaded
+    invalid = []
+    for key in GboxConfig.__dataclass_fields__:
+        if key not in raw:
+            continue
+        value = raw[key]
+        if type(value) is not type(getattr(cfg, key)) or (isinstance(value, str) and "\x00" in value):
+            invalid.append(key)
+            continue
+        if key == "rex_channel":
+            try:
+                value = validate_rex_channel(value)
+            except ValueError:
+                invalid.append(key)
+                continue
+        setattr(cfg, key, value)
+    if invalid:
+        _warn(config_file, f"using defaults for invalid fields: {', '.join(invalid)}.")
+        _backup_corrupt_file(config_file, contents)
     return cfg
 
 
@@ -170,25 +248,24 @@ def save_config(cfg: GboxConfig, config_file: Path = CONFIG_FILE) -> None:
 
 
 def load_boxes(boxes_file: Path = BOXES_FILE) -> dict[str, BoxRecord]:
-    if not boxes_file.exists():
+    loaded = _read_json_object(boxes_file)
+    if loaded is None:
         return {}
-    try:
-        raw = json.loads(boxes_file.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        backup = boxes_file.with_suffix(f".corrupt.{int(time.time())}")
-        try:
-            boxes_file.rename(backup)
-        except OSError:
-            pass
-        return {}
-    except OSError:
-        return {}
+    raw, contents = loaded
     result: dict[str, BoxRecord] = {}
+    invalid = False
     for name, item in raw.items():
         try:
-            result[name] = BoxRecord.from_dict(item)
+            rec = BoxRecord.from_dict(item)
+            if rec.name in result:
+                raise ValueError("duplicate box name")
         except (TypeError, ValueError):
+            _warn(boxes_file, f"skipping invalid box record {short_name(name)!r}.")
+            invalid = True
             continue
+        result[rec.name] = rec
+    if invalid:
+        _backup_corrupt_file(boxes_file, contents)
     return result
 
 
@@ -216,20 +293,24 @@ def remove_box(name: str, boxes_file: Path = BOXES_FILE) -> BoxRecord | None:
 def generate_box_name(provider: str, accelerator: str) -> str:
     """Generate a short, valid DNS/SSH/Rex box name like 'colab-t4-a1b2c3'."""
     acc = accelerator.lower().replace("nvidiatesla", "").replace("_", "-")
-    acc = "".join(c for c in acc if c.isalnum() or c == "-").strip("-") or "cpu"
+    acc = re.sub(r"[^a-z0-9-]", "", acc).strip("-") or "cpu"
     suffix = secrets.token_hex(3)
     return f"{provider}-{acc}-{suffix}"
 
 
+def short_name(name: str) -> str:
+    return f"{name[:117]}..." if len(name) > 120 else name
+
+
 def validate_box_name(name: str) -> str:
     """Validate that a box name is safe for SSH Host, Rex label, and Tailscale hostname."""
-    cleaned = name.strip().lower()
+    cleaned = name.strip()
     if not cleaned:
         raise ValueError("Box name cannot be empty.")
-    if not all(c.isalnum() or c == "-" for c in cleaned) or cleaned.startswith("-") or cleaned.endswith("-"):
+    if not BOX_NAME_RE.fullmatch(cleaned):
         raise ValueError(
-            f"Invalid box name '{name}': use lowercase letters, digits, and hyphens only."
+            f"Invalid box name {short_name(name)!r}: use ASCII letters, digits, and hyphens."
         )
     if len(cleaned) > 40:
-        raise ValueError(f"Box name '{name}' is too long (max 40 chars).")
-    return cleaned
+        raise ValueError(f"Box name {short_name(name)!r} is too long (max 40 chars).")
+    return cleaned.lower()

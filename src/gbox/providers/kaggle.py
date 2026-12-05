@@ -36,6 +36,8 @@ KAGGLE_ACCELERATORS: dict[str, str] = {
     "V5E8": "TpuV5E8",
     "TPUV5E8": "TpuV5E8",
 }
+VALID_KAGGLE_TPUS = {"TPU", "V5E8", "TPUV5E8"}
+VALID_KAGGLE_GPUS = (set(KAGGLE_ACCELERATORS) - VALID_KAGGLE_TPUS) | {"CPU"}
 
 
 class KaggleError(RuntimeError):
@@ -74,16 +76,22 @@ def detect_kaggle_username() -> str:
 
 def resolve_kaggle_accelerator(gpu: str | None, tpu: str | None) -> tuple[str | None, bool, bool, str]:
     """Resolve CLI flags into (accelerator_id, enable_gpu, enable_tpu, display_label)."""
-    if gpu and tpu:
+    if gpu is not None and tpu is not None:
         raise KaggleError("Specify either --gpu or --tpu, not both.")
-    if tpu:
-        key = tpu.upper().replace("-", "")
-        acc = KAGGLE_ACCELERATORS.get(key, tpu)
+    if tpu is not None:
+        key = tpu.upper()
+        if key == "TPU-V5E8":
+            key = "TPUV5E8"
+        if key not in VALID_KAGGLE_TPUS:
+            raise KaggleError(f"Invalid --tpu for Kaggle. Choose from: {', '.join(sorted(VALID_KAGGLE_TPUS))}.")
+        acc = KAGGLE_ACCELERATORS[key]
         return acc, False, True, acc
-    if gpu and gpu.upper() != "CPU":
-        key = gpu.upper().replace("-", "")
-        acc = KAGGLE_ACCELERATORS.get(key, gpu)
-        return acc, True, False, gpu.upper()
+    if gpu is not None:
+        key = gpu.upper()
+        if key not in VALID_KAGGLE_GPUS:
+            raise KaggleError(f"Invalid --gpu for Kaggle. Choose from: {', '.join(sorted(VALID_KAGGLE_GPUS))}.")
+        if key != "CPU":
+            return KAGGLE_ACCELERATORS[key], True, False, gpu.upper()
     return None, False, False, "CPU"
 
 
@@ -126,6 +134,7 @@ def spawn_kaggle(
 ) -> BoxRecord:
     """Push a private Kaggle kernel, wait for HMAC-verified tunnel + Rex readiness, and register locally."""
     status = on_status or (lambda _msg: None)
+    accelerator_id, enable_gpu, enable_tpu, acc_label = resolve_kaggle_accelerator(gpu, tpu)
     require_kaggle_binary()
     username = detect_kaggle_username()
     identity_file = cfg.resolved_ssh_key()
@@ -151,7 +160,6 @@ def spawn_kaggle(
             "`cloudflared` not found on PATH (needed for ProxyCommand). Install with `brew install cloudflared`."
         )
 
-    accelerator_id, enable_gpu, enable_tpu, acc_label = resolve_kaggle_accelerator(gpu, tpu)
     slug = f"gbox-{name}"
     kernel_ref = f"{username}/{slug}"
     ntfy_topic = f"gbox-{secrets.token_hex(16)}"

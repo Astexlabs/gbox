@@ -31,6 +31,22 @@ class ColabError(RuntimeError):
     """Raised when a Colab CLI operation fails."""
 
 
+def resolve_colab_accelerator(gpu: str | None, tpu: str | None) -> tuple[list[str], str]:
+    if gpu is not None and tpu is not None:
+        raise ColabError("Specify either --gpu or --tpu, not both.")
+    if tpu is not None:
+        tpu_val = tpu.lower()
+        if tpu_val not in VALID_COLAB_TPUS:
+            raise ColabError(f"Invalid --tpu for Colab. Choose from: {', '.join(sorted(VALID_COLAB_TPUS))}.")
+        return ["--tpu", tpu_val], f"TPU-{tpu_val}"
+    if gpu is None or gpu.upper() == "CPU":
+        return [], "CPU"
+    gpu_val = gpu.upper()
+    if gpu_val not in VALID_COLAB_GPUS:
+        raise ColabError(f"Invalid --gpu for Colab. Choose from: CPU, {', '.join(sorted(VALID_COLAB_GPUS))}.")
+    return ["--gpu", gpu_val], gpu_val
+
+
 def require_colab_binary() -> str:
     binary = shutil.which("colab")
     if not binary:
@@ -68,13 +84,10 @@ def spawn_colab(
 ) -> BoxRecord:
     """Spawn a Colab runtime, configure working SSH (auto-falling back if 403), and bootstrap Rex."""
     status = on_status or (lambda _msg: None)
+    accelerator_args, accelerator = resolve_colab_accelerator(gpu, tpu)
     colab_bin = require_colab_binary()
     identity_file = cfg.resolved_ssh_key()
     ssh_pubkey = cfg.resolved_ssh_pubkey().read_text(encoding="utf-8").strip()
-
-    # Validate inputs BEFORE creating any remote runtime
-    if gpu and tpu:
-        raise ColabError("Specify either --gpu or --tpu, not both.")
 
     ts_key = cfg.effective_tailscale_auth_key()
     if transport == "tailscale" and not ts_key:
@@ -85,22 +98,7 @@ def spawn_colab(
     if transport == "cloudflared" and not shutil.which("cloudflared"):
         raise ColabError("`cloudflared` not found on PATH. Install with `brew install cloudflared`.")
 
-    new_args = ["new", "-s", name]
-    if tpu:
-        tpu_val = tpu.lower()
-        if tpu_val not in VALID_COLAB_TPUS:
-            raise ColabError(f"Unsupported Colab TPU '{tpu}'. Supported: {', '.join(sorted(VALID_COLAB_TPUS))}")
-        new_args.extend(["--tpu", tpu_val])
-        accelerator = f"TPU-{tpu_val}"
-    elif gpu and gpu.upper() != "CPU":
-        gpu_val = gpu.upper()
-        if gpu_val not in VALID_COLAB_GPUS:
-            raise ColabError(f"Unsupported Colab GPU '{gpu}'. Supported: {', '.join(sorted(VALID_COLAB_GPUS))}")
-        new_args.extend(["--gpu", gpu_val])
-        accelerator = gpu_val
-    else:
-        accelerator = "CPU"
-
+    new_args = ["new", "-s", name, *accelerator_args]
     if high_mem:
         new_args.append("--high-mem")
 

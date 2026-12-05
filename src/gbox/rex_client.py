@@ -45,13 +45,18 @@ def run_rex(
     timeout: float = 30.0,
 ) -> subprocess.CompletedProcess[str]:
     """Run a local rex CLI command and capture output."""
-    binary = require_rex_binary()
-    proc = subprocess.run(
-        [binary, *args],
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    try:
+        binary = require_rex_binary()
+        proc = subprocess.run(
+            [binary, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RexError(f"Rex CLI timed out after {timeout:g}s.") from exc
+    except OSError as exc:
+        raise RexError(f"Could not run Rex CLI: {exc}") from exc
     if check and proc.returncode != 0:
         msg = (proc.stderr or proc.stdout or "").strip()
         raise RexError(f"rex {' '.join(args)} failed (exit {proc.returncode}): {msg}")
@@ -117,7 +122,10 @@ def unregister_host(label: str) -> bool:
     """Remove a remote host from Rex. Returns True if removed."""
     if not find_rex_binary():
         return False
-    proc = run_rex(["hosts", "remove", label], check=False)
+    try:
+        proc = run_rex(["hosts", "remove", label], check=False)
+    except RexError:
+        return False
     return proc.returncode == 0
 
 
@@ -130,7 +138,10 @@ def check_hosts(
     cmd = ["hosts", "check", "--json"]
     if labels:
         cmd.extend(labels)
-    proc = run_rex(cmd, check=False, timeout=timeout)
+    try:
+        proc = run_rex(cmd, check=False, timeout=timeout)
+    except RexError:
+        return {}
     if proc.returncode != 0 or not proc.stdout.strip():
         return {}
     try:
