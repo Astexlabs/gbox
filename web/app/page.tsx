@@ -59,7 +59,7 @@ export default function Page() {
               </span>
               <br />
               <span>
-                Ephemeral GPUs
+                Notebook GPUs
                 <br />
                 over SSH and Rex.
               </span>
@@ -76,7 +76,7 @@ export default function Page() {
               className="platforms"
               aria-label="Supported platforms and tools"
             >
-              Uses your Colab & Kaggle GPUs
+              Your Colab Pro &amp; Kaggle runtimes
             </ul>
           </div>
           <div
@@ -89,20 +89,19 @@ export default function Page() {
 
         <section className="section">
           <SectionGrid />
-          <h2>One CLI for short-lived GPU boxes and repeatable connects.</h2>
+          <h2>One CLI to start, connect to, and stop runtimes.</h2>
           <p>
-            Boot a Colab or Kaggle accelerator, then ssh or rex into the same
-            name until you tear it down. State lives locally, secrets stay
-            permissioned, and teardown cleans up.
+            Start a Colab Pro runtime from your terminal, or SSH into a Kaggle
+            notebook for an interactive shell. gBox gives each session a name
+            and cleans up when you stop.
           </p>
         </section>
 
         <section className="section" id="transports">
-          <h2>Make any remote GPU feel like localhost.</h2>
+          <h2>Work inside your notebook from your terminal.</h2>
           <p>
-            Boxes run where accelerators are cheapest. gbox brings them into one
-            local workflow with a transport per provider and automatic
-            fallbacks.
+            Connect to Colab Pro or Kaggle from your terminal. gBox configures
+            the connection for each provider and handles fallbacks when needed.
           </p>
           <div className="grid2">
             <div className="card">
@@ -246,7 +245,7 @@ export default function Page() {
 
         <section className="section cta" id="download">
           <SectionGrid />
-          <h2>Get an ephemeral GPU in minutes</h2>
+          <h2>Start Colab Pro or Kaggle sessions.</h2>
           <p>Check prerequisites, boot one box, stop it when done.</p>
           <pre className="workflow-code">
             <code>
