@@ -24,7 +24,7 @@ HELP=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    -y|--yes) YES=1 ;;
+    -y|--yes|--non-interactive) YES=1 ;;
     --dry-run) DRY_RUN=1 ;;
     --demo) DEMO=1 ;;
     --base-url|--local-src|--base-url=*|--local-src=*)
@@ -53,6 +53,7 @@ gbox interactive setup (main.sh)
 
 Options:
   -y, --yes             Non-interactive install with recommended defaults
+      --non-interactive Alias for --yes
       --dry-run         Inspect system only; make no changes
       --demo            Sandboxed visual demo (interactive tree, zero changes)
       --base-url URL    Override the bootstrap download URL (install.sh)
@@ -1049,6 +1050,10 @@ run_action_cmd() {
   local action_id="$1" label="$2"
   shift 2
 
+  if [ "$LIVE" -eq 0 ] && [ "$YES" -eq 1 ]; then
+    print_line '  %s\n' "$label"
+  fi
+
   if [ "$DEMO" -eq 0 ]; then
     if ! ACTIVE_LOG=$(mktemp "${TMPDIR:-/tmp}/gbox-act.XXXXXX" 2>/dev/null); then
       action_error "Cannot create an action log in ${TMPDIR:-/tmp}."
@@ -1185,6 +1190,21 @@ perform_action() {
       if [ -n "$GBOX_LOCAL_SRC" ]; then
         run_action_cmd "$act" "Installing gbox from $GBOX_LOCAL_SRC..." uv tool install --force --editable "$GBOX_LOCAL_SRC" || return 1
       else
+        if [ "$DEMO" -eq 0 ] && ! command -v git >/dev/null 2>&1; then
+          if [ "$OS_NAME" = "Linux" ] && command -v apt-get >/dev/null 2>&1; then
+            if [ "$(id -u)" -eq 0 ]; then
+              run_action_cmd "$act" "Installing Git..." env DEBIAN_FRONTEND=noninteractive apt-get install -y git || return 1
+            elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+              run_action_cmd "$act" "Installing Git..." sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y git || return 1
+            else
+              action_error "Git is required. Install git and retry."
+              return 1
+            fi
+          else
+            action_error "Git is required. Install git and retry."
+            return 1
+          fi
+        fi
         run_action_cmd "$act" "Installing latest gbox..." uv tool install --force "$GBOX_REPO_URL" || return 1
       fi
       HAS_GBOX=1; GBOX_VER="gbox 0.1.0"
@@ -1231,7 +1251,7 @@ perform_action() {
       HAS_COLAB_AUTH=1
       ;;
     kaggle_install)
-      run_action_cmd "$act" "Installing / updating kaggle CLI..." uv tool install -U kaggle || return 1
+      run_action_cmd "$act" "Installing / updating kaggle CLI..." uv tool install -U --with six kaggle || return 1
       HAS_KAGGLE=1; KAGGLE_VER="Kaggle CLI 2.2.5"
       ;;
     kaggle_auth)

@@ -13,7 +13,7 @@ parse_flags() {
   help_requested=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
-      --yes|-y) NON_INTERACTIVE=1 ;;
+      --yes|-y|--non-interactive) NON_INTERACTIVE=1 ;;
       --dry-run) DRY_RUN=1 ;;
       --demo) ;;
       --help|-h) help_requested=1 ;;
@@ -46,6 +46,7 @@ Usage:
 
 Options:
   -y, --yes            Non-interactive mode (accept defaults, skip auth prompts)
+      --non-interactive Alias for --yes
       --dry-run        Inspect system and show what would be installed/updated
       --demo           Run a sandboxed visual demo (interactive, changes nothing)
       --base-url URL   Override base URL for fetching main.sh
