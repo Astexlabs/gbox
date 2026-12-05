@@ -4,7 +4,7 @@
 
 set -eu
 
-GBOX_BASE_URL="${GBOX_BASE_URL:-https://domain.tld}"
+GBOX_BASE_URL="${GBOX_BASE_URL:-https://gbox-seven.vercel.app}"
 MAIN_SCRIPT_NAME="main.sh"
 DRY_RUN=0
 NON_INTERACTIVE=0

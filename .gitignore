@@ -102,3 +102,4 @@ node_modules/
 .next/
 *.tsbuildinfo
 .cursor/hooks/state/
+.vercel
