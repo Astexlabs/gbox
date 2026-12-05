@@ -300,7 +300,7 @@ export default function RexInstallerDemo() {
           <span className="rex-arrow">~&gt;</span>{" "}
           <span className="rex-cmd">curl -fsSL</span>{" "}
           <span className="rex-url">
-            https://gbox-seven.vercel.app/install.sh
+            https://gbox.astexlabs.com/install.sh
           </span>{" "}
           <span className="rex-cmd">| sh</span>
         </div>
