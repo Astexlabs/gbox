@@ -8,6 +8,11 @@ Spawn and connect to **Google Colab** and **Kaggle** GPU/TPU boxes over **SSH** 
 # Check local setup
 gbox doctor
 
+# List canonical GPU/TPU types accepted by `gbox up` (per provider, optionally JSON)
+gbox gpus
+gbox gpus colab
+gbox gpus kaggle --json
+
 # Spawn a Colab T4 GPU box (SSH + Rex auto-configured)
 gbox up colab --gpu T4
 
@@ -46,6 +51,7 @@ Then `gbox` automatically enrolls:
 | Command | Description |
 | --- | --- |
 | `gbox up <colab\|kaggle> [name]` | Spawn box, bootstrap `sshd` + `rex`, update `~/.ssh/config` & `rex hosts` |
+| `gbox gpus [colab\|kaggle] [--json]` | List canonical GPU/TPU/CPU types accepted by `gbox up` per provider (live quota: `gbox usage`) |
 | `gbox ls [--check]` | List managed boxes and optional live reachability |
 | `gbox ssh <name> [-- cmd]` | Open SSH shell or run a command on a box |
 | `gbox rex <name> [args...]` | Run `rex -S <name> ...` |
