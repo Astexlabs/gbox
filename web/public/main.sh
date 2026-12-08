@@ -392,11 +392,11 @@ print_banner() {
   print_line '\n  %s·  ·  ·  ·  ·  ·  ·  ·  ·  ·  ·  ·  ·  ·  ·  ·  ·  ·  ·  ·%s\n\n' "$LINE" "$RST"
 }
 
-# ── System State Model (8 top-level nodes) ────────────────────────────────────
-# Indices: 0=uv, 1=ssh, 2=cloudflared, 3=gbox, 4=colab, 5=kaggle, 6=rex, 7=tailscale
+# ── System State Model (8 top-level nodes + demo-only acquisition node) ───────
+# Indices: 0=uv, 1=ssh, 2=cloudflared, 3=gbox, 4=colab, 5=kaggle, 6=rex, 7=tailscale, 8=acquisition (demo only)
 
-NODE_NAMES=("uv" "SSH key" "cloudflared" "gbox" "Colab CLI" "Kaggle CLI" "Rex CLI" "Tailscale")
-NODE_EXPANDED=(0 0 0 0 0 0 0 0)
+NODE_NAMES=("uv" "SSH key" "cloudflared" "gbox" "Colab CLI" "Kaggle CLI" "Rex CLI" "Tailscale" "Acquisition")
+NODE_EXPANDED=(0 0 0 0 0 0 0 0 0)
 
 HAS_UV=0;          UV_VER=""
 HAS_PATH=0
@@ -590,6 +590,9 @@ get_node_status() {
         NODE_ST="missing"; NODE_DETAIL="optional (cloudflared works without it)"
       fi
       ;;
+    8)
+      NODE_ST="info"; NODE_DETAIL="mocked previews · no changes"
+      ;;
   esac
 }
 
@@ -661,6 +664,9 @@ get_primary_action() {
         PRIMARY_HINT="→ options"
       fi
       ;;
+    8)
+      PRIMARY_ACT="acq_kaggle_ok"; PRIMARY_HINT="enter preview"
+      ;;
   esac
 }
 
@@ -693,13 +699,14 @@ action_to_node() {
     kaggle_install|kaggle_auth) echo 5 ;;
     rex_link|rex_info) echo 6 ;;
     ts_set|ts_clear) echo 7 ;;
+    acq_kaggle_ok|acq_kaggle_timeout|acq_colab_ok) echo 8 ;;
     *) echo -1 ;;
   esac
 }
 
 # Build visible rows for the tree TUI:
 # ROW_KIND: "node" | "action" | "finish"
-# ROW_NODE: 0..7 (or -1 for finish)
+# ROW_NODE: 0..8 (or -1 for finish)
 # ROW_ACTION: action ID string
 # ROW_LABEL: display text
 # ROW_STATE: ok|todo|info
@@ -730,7 +737,11 @@ rebuild_rows() {
   ROW_IS_LAST=()
 
   local n=0
-  while [ "$n" -lt 8 ]; do
+  while [ "$n" -lt "${#NODE_NAMES[@]}" ]; do
+    if [ "$n" -eq 8 ] && [ "$DEMO" -eq 0 ]; then
+      n=$((n + 1))
+      continue
+    fi
     ROW_KIND+=("node")
     ROW_NODE+=("$n")
     ROW_ACTION+=("")
@@ -817,6 +828,11 @@ rebuild_rows() {
           else
             add_action_row 7 "ts_set" "Set optional Tailscale auth key (hidden input)" "todo" 1
           fi
+          ;;
+        8) # Acquisition (demo sandbox only)
+          add_action_row 8 "acq_kaggle_ok" "Preview: gbox up kaggle (queued, then ready)" "info" 0
+          add_action_row 8 "acq_kaggle_timeout" "Preview: gbox up kaggle (timeout failure)" "info" 0
+          add_action_row 8 "acq_colab_ok" "Preview: gbox up colab (tunnel fallback)" "info" 1
           ;;
       esac
     fi
@@ -1109,6 +1125,83 @@ run_terminal_cmd() {
   return "$result"
 } 3<&0
 
+acq_print() {
+  local color="$1" text="$2" delay="${3:-0.45}"
+  print_line '  %s%s%s\n' "$color" "$text" "$RST"
+  sleep "$delay"
+}
+
+demo_acquisition_preview() {
+  local kind="$1" result=0
+  clear_tree_area
+  printf '%s' "$SHOW_CURSOR"
+  print_line '  %s◆%s Mocked acquisition preview — demo sandbox, no network calls\n\n' "$HW3" "$RST"
+  case "$kind" in
+    acq_kaggle_ok)
+      print_line '  %s$ gbox up kaggle vpskg%s\n' "$HW2" "$RST"
+      acq_print "$BOLD$HW2" "Spawning kaggle box 'vpskg'..." 0.6
+      acq_print "$INK" "├─ [+0s] Kaggle GPU quota: 30.00h remaining (refreshes 2026-12-12T00:00:00+00:00)"
+      acq_print "$INK" "├─ [+0s] Pushing private Kaggle kernel 'astexlabs/gbox-vpskg' (T4, cloudflared)..."
+      acq_print "$INK" "├─ [+8s] Waiting for Kaggle kernel 'astexlabs/gbox-vpskg' to boot and open tunnel..." 0.6
+      acq_print "$MUTED" '│   └─ astexlabs/gbox-vpskg has status "KernelWorkerStatus.QUEUED" (waited 16s/5m)' 0.7
+      acq_print "$MUTED" '│   └─ astexlabs/gbox-vpskg has status "KernelWorkerStatus.QUEUED" (waited 48s/5m)' 0.7
+      acq_print "$MUTED" '│   └─ astexlabs/gbox-vpskg has status "KernelWorkerStatus.QUEUED" (waited 1m20s/5m)' 0.7
+      acq_print "$MUTED" '│   └─ astexlabs/gbox-vpskg has status "KernelWorkerStatus.RUNNING" (waited 1m36s/5m)' 0.7
+      acq_print "$INK" "├─ [+1m40s] Configuring ~/.ssh/config host 'vpskg'..."
+      acq_print "$INK" "├─ [+1m41s] Verifying SSH connectivity to 'vpskg'..."
+      acq_print "$INK" "├─ [+1m52s] Registering 'vpskg' in Rex hosts..."
+      acq_print "$GREEN$BOLD" "└─ [+1m52s] Done in 1m 52s" 0.5
+      acq_print "$MUTED" "Box ready: vpskg (kaggle · T4 · cloudflared)" 0.3
+      acq_print "$MUTED" "SSH: ssh vpskg · teardown: gbox stop vpskg" 0.3
+      STATUS_LINE="${GREEN}✓${RST} ${INK}Mocked acquisition finished — press enter on another preview to replay${RST}"
+      ;;
+    acq_kaggle_timeout)
+      print_line '  %s$ gbox up kaggle vpskg%s\n' "$HW2" "$RST"
+      acq_print "$BOLD$HW2" "Spawning kaggle box 'vpskg'..." 0.6
+      acq_print "$INK" "├─ [+0s] Kaggle GPU quota: 30.00h remaining (refreshes 2026-12-12T00:00:00+00:00)"
+      acq_print "$INK" "├─ [+0s] Pushing private Kaggle kernel 'astexlabs/gbox-vpskg' (T4, cloudflared)..."
+      acq_print "$INK" "├─ [+8s] Waiting for Kaggle kernel 'astexlabs/gbox-vpskg' to boot and open tunnel..." 0.6
+      acq_print "$MUTED" '│   └─ astexlabs/gbox-vpskg has status "KernelWorkerStatus.QUEUED" (waited 16s/5m)' 0.6
+      acq_print "$MUTED" '│   └─ astexlabs/gbox-vpskg has status "KernelWorkerStatus.QUEUED" (waited 48s/5m)' 0.6
+      acq_print "$MUTED" '│   └─ astexlabs/gbox-vpskg has status "KernelWorkerStatus.QUEUED" (waited 1m20s/5m)' 0.6
+      acq_print "$MUTED" '│   └─ astexlabs/gbox-vpskg has status "KernelWorkerStatus.QUEUED" (waited 2m24s/5m)' 0.6
+      acq_print "$MUTED" '│   └─ astexlabs/gbox-vpskg has status "KernelWorkerStatus.QUEUED" (waited 4m32s/5m)' 0.6
+      acq_print "$INK" "├─ [+5m00s] Rolling back Kaggle kernel 'astexlabs/gbox-vpskg' after failure..."
+      acq_print "$RED$BOLD" "└─ [+5m00s] Failed after 5m 00s" 0.5
+      acq_print "$RED" "Error: Timed out after 300s waiting for Kaggle kernel 'astexlabs/gbox-vpskg' to become ready." 0.4
+      acq_print "$RED" 'Last Kaggle status: astexlabs/gbox-vpskg has status "KernelWorkerStatus.QUEUED"' 0.3
+      acq_print "$RED" "Likely cause: the kernel stayed queued — Kaggle GPU capacity or weekly quota is the usual bottleneck (see \`gbox usage kaggle\` for remaining hours)" 0.3
+      acq_print "$RED" "Try: retry with \`gbox up kaggle vpskg\`, raise --timeout, or switch GPU (\`gbox gpus kaggle\`, e.g. \`--gpu T4X2\`)" 0.3
+      acq_print "$RED" "The kernel was rolled back (delete attempted) after this failure, so \`kaggle kernels status astexlabs/gbox-vpskg\` will not find it." 0.3
+      acq_print "$MUTED" "--- Logs (tail) --- (no logs captured)" 0.3
+      STATUS_LINE="${RED}✗${RST} ${INK}Mocked acquisition timed out — failure signals shown above${RST}"
+      result=1
+      ;;
+    acq_colab_ok)
+      print_line '  %s$ gbox up colab demo1 --gpu T4%s\n' "$HW2" "$RST"
+      acq_print "$BOLD$HW2" "Spawning colab box 'demo1'..." 0.6
+      acq_print "$INK" "├─ [+0s] Creating Colab session 'demo1' (T4)..." 0.6
+      acq_print "$INK" "├─ [+18s] Testing native Colab SSH on 'demo1'..."
+      acq_print "$INK" "├─ [+19s] Native Colab SSH unavailable (falling back to sshd + cloudflared)..."
+      acq_print "$INK" "├─ [+20s] Bootstrapping 'demo1' (cloudflared + Rex)..." 0.6
+      acq_print "$INK" "├─ [+44s] Waiting for DNS propagation of 'orange-lion-1234.trycloudflare.com'..."
+      acq_print "$INK" "├─ [+48s] Verifying SSH tunnel to 'demo1'..."
+      acq_print "$INK" "├─ [+58s] Registering 'demo1' in Rex hosts..."
+      acq_print "$GREEN$BOLD" "└─ [+58s] Done in 58s" 0.5
+      acq_print "$MUTED" "Box ready: demo1 (colab · T4 · cloudflared)" 0.3
+      acq_print "$MUTED" "SSH: ssh demo1 · teardown: gbox stop demo1" 0.3
+      STATUS_LINE="${GREEN}✓${RST} ${INK}Mocked acquisition finished — press enter on another preview to replay${RST}"
+      ;;
+  esac
+  print_line '\n  %sPress any key to return to setup...%s' "$MUTED" "$RST"
+  KEY=""
+  while [ -z "$KEY" ]; do
+    read_key
+  done
+  printf '\n%s' "$HIDE_CURSOR"
+  return "$result"
+}
+
 perform_action() {
   local act="$1"
   case "$act" in
@@ -1300,6 +1393,14 @@ perform_action() {
       fi
       HAS_TS_KEY=0
       STATUS_LINE="${GREEN}✓${RST} ${INK}Cleared Tailscale auth key${RST}"
+      ;;
+    acq_kaggle_ok|acq_kaggle_timeout|acq_colab_ok)
+      if [ "$DEMO" -eq 1 ]; then
+        demo_acquisition_preview "$act" || return 1
+      else
+        action_error "Acquisition previews run in the demo sandbox (rerun with --demo)"
+        return 1
+      fi
       ;;
   esac
 }
@@ -1593,7 +1694,7 @@ else
         if [ "$kind" != "finish" ] && [ "${NODE_EXPANDED[$nid]}" -eq 1 ]; then
           collapse_node "$nid"
         else
-          for ((nid=7; nid>=0; nid--)); do
+          for ((nid=8; nid>=0; nid--)); do
             if [ "${NODE_EXPANDED[$nid]}" -eq 1 ]; then
               collapse_node "$nid"
               break
