@@ -50,7 +50,7 @@ Then `gbox` automatically enrolls:
 
 | Command | Description |
 | --- | --- |
-| `gbox up <colab\|kaggle> [name]` | Spawn box, bootstrap `sshd` + `rex`, update `~/.ssh/config` & `rex hosts` |
+| `gbox up <colab\|kaggle> [name]` | Spawn box with a persistent step-tree log, bootstrap `sshd` + `rex`, update `~/.ssh/config` & `rex hosts` |
 | `gbox gpus [colab\|kaggle] [--json]` | List canonical GPU/TPU/CPU types accepted by `gbox up` per provider (live quota: `gbox usage`) |
 | `gbox ls [--check]` | List managed boxes and optional live reachability |
 | `gbox ssh <name> [-- cmd]` | Open SSH shell or run a command on a box |
