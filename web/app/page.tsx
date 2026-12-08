@@ -91,6 +91,9 @@ export default function Page() {
               <a className="button secondary" href="https://github.com/astexlabs/gbox" target="_blank" rel="noopener noreferrer">
                 <GitHubIcon /> GitHub
               </a>
+              <a className="button secondary" href="/sandbox">
+                <span aria-hidden="true">▶</span> Sandbox
+              </a>
             </div>
             <ul
               className="platforms"
