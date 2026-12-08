@@ -133,6 +133,8 @@ def test_up_rolls_back_when_registry_write_fails(
     assert result.exit_code == 1
     assert "Could not save box state" in result.stderr
     assert "Box ready" not in result.stdout
+    assert "Failed after" in result.stdout
+    assert "Done in" not in result.stdout
     stop.assert_called_once_with(record)
 
 
@@ -615,3 +617,112 @@ def test_gpus_catalog_matches_resolvers() -> None:
     by_key = {(row["provider"], row["type"]): row for row in rows}
     assert by_key[("kaggle", "T4")]["accelerator"] == "NvidiaTeslaT4"
     assert by_key[("kaggle", "T4X2")]["accelerator"] == "NvidiaTeslaT4"
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [(0, "0s"), (59, "59s"), (60, "1m 00s"), (272, "4m 32s"), (3600, "60m 00s"), (-5, "0s")],
+)
+def test_elapsed_label(seconds: float, expected: str) -> None:
+    assert cli._elapsed_label(seconds) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("0m 16s / 5m 00s", "16s/5m"),
+        ("4m 32s / 5m 00s", "4m32s/5m"),
+        ("1m 04s / 1m 30s", "1m4s/1m30s"),
+        ("1m 04s / 0m 45s", "1m4s/45s"),
+        ("0m 05s", "5s"),
+        ("45s", "45s"),
+        ("soon", "soon"),
+    ],
+)
+def test_compact_waited(text: str, expected: str) -> None:
+    assert cli._compact_waited(text) == expected
+
+
+def _ordered_positions(output: str, markers: list[str]) -> list[int]:
+    positions = [output.index(marker) for marker in markers]
+    assert positions == sorted(positions), output
+    return positions
+
+
+def test_up_shows_persistent_acquisition_tree(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_spawn(**kwargs):
+        on_status = kwargs["on_status"]
+        on_status("Pushing private Kaggle kernel 'tester/gbox-test-box' (T4, cloudflared)...")
+        on_status("Waiting for Kaggle kernel 'tester/gbox-test-box' to boot and open tunnel...")
+        on_status('Kaggle status (0m 16s / 5m 00s): tester/gbox-test-box has status "KernelWorkerStatus.QUEUED"')
+        on_status('Kaggle status (0m 32s / 5m 00s): tester/gbox-test-box has status "KernelWorkerStatus.QUEUED"')
+        on_status('Kaggle status (0m 48s / 5m 00s): tester/gbox-test-box has status "KernelWorkerStatus.RUNNING"')
+        on_status("Configuring ~/.ssh/config host 'test-box'...")
+        on_status("Configuring ~/.ssh/config host 'test-box'...")
+        on_status("Verifying SSH connectivity to 'test-box'...")
+        return box("kaggle")
+
+    monkeypatch.setattr(cli, "spawn_kaggle", fake_spawn)
+    result = runner.invoke(cli.app, ["up", "kaggle", "test-box"], env={"COLUMNS": "250"})
+    assert result.exit_code == 0, result.output
+    out = result.stdout
+    _ordered_positions(
+        out,
+        [
+            "Spawning kaggle box 'test-box'",
+            "Pushing private Kaggle kernel",
+            "Waiting for Kaggle kernel",
+            "KernelWorkerStatus.QUEUED",
+            "KernelWorkerStatus.RUNNING",
+            "Configuring ~/.ssh/config host 'test-box'",
+            "Verifying SSH connectivity to 'test-box'",
+            "Done in",
+            "Box ready:",
+        ],
+    )
+    assert out.count("KernelWorkerStatus.QUEUED") == 1
+    assert out.count("Configuring ~/.ssh/config host 'test-box'") == 1
+    assert "(waited 48s/5m)" in out
+    assert "(waited 0m 48s / 5m 00s)" not in out
+    assert "[+" in out
+    assert "├─" in out
+
+
+def test_up_acquisition_tree_marks_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_spawn(**kwargs):
+        kwargs["on_status"]("Pushing private Kaggle kernel 'tester/gbox-test-box' (T4, cloudflared)...")
+        kwargs["on_status"]("Rolling back Kaggle kernel 'tester/gbox-test-box' after failure...")
+        raise cli.KaggleError("boot timed out")
+
+    monkeypatch.setattr(cli, "spawn_kaggle", fake_spawn)
+    result = runner.invoke(cli.app, ["up", "kaggle", "test-box"])
+    assert result.exit_code == 1, result.output
+    assert "Pushing private Kaggle kernel" in result.stdout
+    assert "Rolling back Kaggle kernel" in result.stdout
+    assert "└─" in result.stdout
+    assert "Failed after" in result.stdout
+    assert "Box ready:" not in result.stdout
+    assert "boot timed out" in result.stderr
+
+
+def test_up_validation_failure_has_no_acquisition_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawn = Mock(side_effect=AssertionError("provider prerequisites were reached"))
+    monkeypatch.setattr(cli, "spawn_kaggle", spawn)
+    result = runner.invoke(cli.app, ["up", "kaggle", "test-box", "--gpu", "H100"])
+    assert result.exit_code == 1, result.output
+    assert "Spawning kaggle box" not in result.stdout
+    spawn.assert_not_called()
+
+
+def test_up_acquisition_log_finishes_on_keyboard_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_spawn(**kwargs):
+        kwargs["on_status"]("Pushing private Kaggle kernel 'tester/gbox-test-box' (T4, cloudflared)...")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "spawn_kaggle", fake_spawn)
+    result = runner.invoke(cli.app, ["up", "kaggle", "test-box"])
+    assert result.exit_code == 130
+    assert "Pushing private Kaggle kernel" in result.stdout
+    assert "Failed after" in result.stdout
