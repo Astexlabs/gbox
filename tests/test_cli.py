@@ -30,6 +30,10 @@ def box(provider: str = "colab") -> config.BoxRecord:
     return config.BoxRecord("test-box", provider, "T4", "colab", "test-box")
 
 
+def write_config(**overrides: object) -> None:
+    cli.CONFIG_FILE.write_text(json.dumps(overrides), encoding="utf-8")
+
+
 @pytest.mark.parametrize("option", ["--version", "-V", "version"])
 def test_version(option: str) -> None:
     result = runner.invoke(cli.app, [option])
@@ -311,3 +315,303 @@ def test_ls_json_is_strict_and_preserves_strings(tmp_path: Path) -> None:
     assert "Infinity" not in result.stdout
     assert [row["max_hours"] for row in json.loads(result.stdout)] == [0.0, 0.0, 0.0]
     assert [row["rex_endpoints"] for row in json.loads(result.stdout)] == [[endpoint]] * 3
+
+
+@pytest.mark.parametrize(
+    ("args", "present", "absent"),
+    [
+        ([], ["T4", "L4", "G4", "A100", "H100", "T4X2", "P100", "v5e1", "V5E8", "CPU"], []),
+        (["colab"], ["A100", "H100", "v6e1"], ["P100", "T4X2", "V5E8"]),
+        (["kaggle"], ["T4X2", "P100", "V5E8"], ["A100", "H100", "v5e1", "v6e1"]),
+        (["COLAB"], ["A100"], ["P100"]),
+    ],
+)
+def test_gpus_lists_provider_types(args: list[str], present: list[str], absent: list[str]) -> None:
+    result = runner.invoke(cli.app, ["gpus", *args])
+    assert result.exit_code == 0, result.output
+    for value in present:
+        assert value in result.stdout
+    for value in absent:
+        assert value not in result.stdout
+    assert "gbox usage" in result.stdout
+
+
+def test_gpus_json_matches_supported_catalog() -> None:
+    result = runner.invoke(cli.app, ["gpus", "--json"])
+    assert result.exit_code == 0, result.output
+    rows = json.loads(result.stdout)
+    by_key = {(row["provider"], row["type"]): row for row in rows}
+
+    assert {row["type"] for row in rows if row["provider"] == "colab" and row["kind"] == "gpu"} == {
+        "T4",
+        "L4",
+        "G4",
+        "A100",
+        "H100",
+    }
+    assert by_key[("colab", "T4")]["is_default"] is True
+    assert by_key[("colab", "v5e1")]["flag"] == "--tpu"
+    assert by_key[("kaggle", "T4")]["is_default"] is True
+    assert by_key[("kaggle", "T4")]["accelerator"] == "NvidiaTeslaT4"
+    assert by_key[("kaggle", "P100")]["accelerator"] == "NvidiaTeslaP100"
+    assert by_key[("kaggle", "V5E8")]["accelerator"] == "TpuV5E8"
+    assert by_key[("kaggle", "CPU")]["kind"] == "cpu"
+
+
+def test_gpus_json_filters_by_provider() -> None:
+    result = runner.invoke(cli.app, ["gpus", "kaggle", "--json"])
+    assert result.exit_code == 0, result.output
+    rows = json.loads(result.stdout)
+    assert rows
+    assert {row["provider"] for row in rows} == {"kaggle"}
+
+
+@pytest.mark.parametrize("provider", ["bogus", "", "  "])
+def test_gpus_rejects_unknown_provider(provider: str) -> None:
+    result = runner.invoke(cli.app, ["gpus", provider])
+    assert result.exit_code == 1, result.output
+    assert "Unknown provider" in result.stderr
+
+
+def test_gpus_appears_in_help() -> None:
+    result = runner.invoke(cli.app, ["--help"])
+    assert result.exit_code == 0, result.output
+    assert "gpus" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("overrides", "provider", "expected_type"),
+    [
+        ({"default_kaggle_gpu": "nvidiateslat4"}, "kaggle", "T4"),
+        ({"default_kaggle_gpu": "NVIDIATESLAT4"}, "kaggle", "T4"),
+        ({"default_kaggle_gpu": "NvidiaTeslaP100"}, "kaggle", "P100"),
+        ({"default_kaggle_gpu": "nvidiateslap100"}, "kaggle", "P100"),
+        ({"default_kaggle_gpu": "t4x2"}, "kaggle", "T4X2"),
+        ({"default_colab_gpu": "a100"}, "colab", "A100"),
+        ({"default_colab_gpu": "cpu"}, "colab", "CPU"),
+        ({"default_kaggle_gpu": "cpu"}, "kaggle", "CPU"),
+    ],
+)
+def test_gpus_canonicalizes_stored_default(
+    overrides: dict[str, object], provider: str, expected_type: str
+) -> None:
+    write_config(**overrides)
+    result = runner.invoke(cli.app, ["gpus", provider, "--json"])
+    assert result.exit_code == 0, result.output
+    assert "Warning" not in result.stderr
+    rows = json.loads(result.stdout)
+    defaults = [row for row in rows if row["provider"] == provider and row["is_default"]]
+    assert len(defaults) == 1
+    assert defaults[0]["type"] == expected_type
+
+
+@pytest.mark.parametrize(
+    ("overrides", "provider", "key"),
+    [
+        ({"default_kaggle_gpu": "bogus"}, "kaggle", "default_kaggle_gpu"),
+        ({"default_colab_gpu": "BOGUS"}, "colab", "default_colab_gpu"),
+        ({"default_kaggle_gpu": " T4 "}, "kaggle", "default_kaggle_gpu"),
+        ({"default_colab_gpu": " T4"}, "colab", "default_colab_gpu"),
+    ],
+)
+def test_gpus_warns_on_invalid_stored_default(
+    overrides: dict[str, object], provider: str, key: str
+) -> None:
+    write_config(**overrides)
+    result = runner.invoke(cli.app, ["gpus", provider, "--json"])
+    assert result.exit_code == 0, result.output
+    rows = json.loads(result.stdout)
+    assert "Warning" in result.stderr
+    assert key in result.stderr
+    assert "is not a supported type" in result.stderr
+    assert not any(row["is_default"] for row in rows if row["provider"] == provider)
+
+
+def test_gpus_warns_for_each_invalid_default_in_scope() -> None:
+    write_config(default_colab_gpu="BOGUS", default_kaggle_gpu="bogus")
+    result = runner.invoke(cli.app, ["gpus", "--json"])
+    assert result.exit_code == 0, result.output
+    rows = json.loads(result.stdout)
+    assert not any(row["is_default"] for row in rows)
+    assert "default_colab_gpu 'BOGUS'" in result.stderr
+    assert "default_kaggle_gpu 'bogus'" in result.stderr
+
+
+def test_gpus_does_not_warn_for_out_of_scope_invalid_default() -> None:
+    write_config(default_kaggle_gpu="bogus")
+    result = runner.invoke(cli.app, ["gpus", "colab", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)
+    assert "Warning" not in result.stderr
+    assert "default_kaggle_gpu" not in result.stderr
+
+
+def test_gpus_valid_defaults_do_not_warn() -> None:
+    result = runner.invoke(cli.app, ["gpus", "--json"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)
+    assert "Warning" not in result.stderr
+
+
+def test_gpus_p100_note() -> None:
+    result = runner.invoke(cli.app, ["gpus", "--json"])
+    assert result.exit_code == 0, result.output
+    rows = json.loads(result.stdout)
+    expected_keys = {"provider", "type", "kind", "flag", "accelerator", "is_default", "example", "note"}
+    for row in rows:
+        assert set(row.keys()) == expected_keys
+    by_key = {(row["provider"], row["type"]): row for row in rows}
+    p100 = by_key[("kaggle", "P100")]
+    assert p100["note"] == "Retired upstream; sessions run on a replacement GPU"
+    assert "retired" in p100["note"].lower()
+    for row in rows:
+        if not (row["provider"] == "kaggle" and row["type"] == "P100"):
+            assert row["note"] == ""
+
+
+def test_gpus_table_shows_p100_note() -> None:
+    result = runner.invoke(cli.app, ["gpus", "kaggle"], env={"COLUMNS": "250"})
+    assert result.exit_code == 0, result.output
+    assert "Note" in result.stdout
+    assert "Retired upstream" in result.stdout
+
+
+def test_gpus_describes_canonical_types() -> None:
+    result = runner.invoke(cli.app, ["gpus", "colab"])
+    assert result.exit_code == 0, result.output
+    assert "Canonical types accepted" in result.stdout
+    help_result = runner.invoke(cli.app, ["gpus", "--help"])
+    assert help_result.exit_code == 0, help_result.output
+    assert "canonical" in help_result.stdout.lower()
+
+
+def test_up_help_mentions_p100_retired() -> None:
+    result = runner.invoke(cli.app, ["up", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "P100" in result.stdout
+    assert "retired" in result.stdout.lower()
+
+
+@pytest.mark.parametrize(
+    "provider",
+    [
+        "[red]bogus[/red]",
+        "bogus\ninjected",
+        "\x1b[31mbogus\x1b[0m",
+        "x" * 5000,
+        "tskey-supersecretvalue123456",
+    ],
+)
+def test_gpus_rejects_unsafe_provider(provider: str) -> None:
+    result = runner.invoke(cli.app, ["gpus", provider])
+    assert result.exit_code == 1, result.output
+    assert result.stdout == ""
+    assert "Unknown provider" in result.stderr
+
+
+def test_gpus_rejects_markup_provider() -> None:
+    result = runner.invoke(cli.app, ["gpus", "[red]bogus[/red]"])
+    assert result.exit_code == 1, result.output
+    assert result.stdout == ""
+    assert "[red]bogus[/red]" in result.stderr
+
+
+def test_gpus_rejects_newline_provider() -> None:
+    result = runner.invoke(cli.app, ["gpus", "bogus\ninjected"])
+    assert result.exit_code == 1, result.output
+    assert result.stdout == ""
+    assert "bogus\ninjected" not in result.stderr
+    assert "bogusinjected" in result.stderr
+    quoted = result.stderr.split("'")[1]
+    assert "\n" not in quoted
+
+
+def test_gpus_rejects_ansi_provider() -> None:
+    result = runner.invoke(cli.app, ["gpus", "\x1b[31mbogus\x1b[0m"])
+    assert result.exit_code == 1, result.output
+    assert result.stdout == ""
+    assert "\x1b" not in result.stderr
+    assert "bogus" in result.stderr
+
+
+def test_gpus_rejects_long_provider() -> None:
+    result = runner.invoke(cli.app, ["gpus", "x" * 5000], env={"COLUMNS": "250"})
+    assert result.exit_code == 1, result.output
+    assert result.stdout == ""
+    assert "x" * 117 + "..." in result.stderr
+    assert "x" * 118 not in result.stderr
+    assert len(result.stderr) < 500
+
+
+def test_gpus_rejects_secret_provider() -> None:
+    secret = "tskey-supersecretvalue123456"
+    result = runner.invoke(cli.app, ["gpus", secret])
+    assert result.exit_code == 1, result.output
+    assert result.stdout == ""
+    assert secret not in result.stderr
+    assert "supersecretvalue" not in result.stderr
+    assert "tskey-[REDACTED]" in result.stderr
+
+
+@pytest.mark.parametrize("command", ["gpus", "up", "usage"])
+def test_unknown_provider_is_sanitized_in_all_commands(command: str) -> None:
+    secret = "tskey-supersecretvalue123456"
+    result = runner.invoke(cli.app, [command, secret])
+    assert result.exit_code == 1, result.output
+    assert result.stdout == ""
+    assert "Unknown provider" in result.stderr
+    assert secret not in result.stderr
+    assert "\x1b" not in result.stderr
+
+
+@pytest.mark.parametrize("provider", ["", "  "])
+def test_usage_rejects_empty_provider(provider: str) -> None:
+    result = runner.invoke(cli.app, ["usage", provider])
+    assert result.exit_code == 1, result.output
+    assert result.stdout == ""
+    assert "Unknown provider" in result.stderr
+
+
+def test_gpus_examples_track_configured_default() -> None:
+    write_config(default_colab_gpu="A100")
+    result = runner.invoke(cli.app, ["gpus", "colab"])
+    assert result.exit_code == 0, result.output
+    assert "gbox up colab --gpu A100" in result.stdout
+    assert "gbox up colab --gpu T4" not in result.stdout
+
+
+def test_gpus_examples_use_canonical_kaggle_default() -> None:
+    write_config(default_kaggle_gpu="nvidiateslat4")
+    result = runner.invoke(cli.app, ["gpus", "kaggle"])
+    assert result.exit_code == 0, result.output
+    assert "gbox up kaggle --gpu T4" in result.stdout
+    assert "--gpu nvidiateslat4" not in result.stdout.lower()
+
+
+def test_gpus_examples_fall_back_without_default() -> None:
+    write_config(default_colab_gpu="BOGUS")
+    result = runner.invoke(cli.app, ["gpus", "colab"])
+    assert result.exit_code == 0, result.output
+    assert "Warning" in result.stderr
+    assert "gbox up colab --gpu T4" in result.stdout
+
+
+def test_gpus_catalog_matches_resolvers() -> None:
+    rows = cli._gpu_rows(cli.load_config(), None)
+    assert rows
+    for row in rows:
+        if row["provider"] == "colab":
+            if row["kind"] == "tpu":
+                _, label = cli.resolve_colab_accelerator(None, row["type"])
+            else:
+                _, label = cli.resolve_colab_accelerator(row["type"], None)
+            assert label == row["accelerator"]
+        else:
+            if row["kind"] == "tpu":
+                acc_id, *_ = cli.resolve_kaggle_accelerator(None, row["type"])
+            else:
+                acc_id, *_ = cli.resolve_kaggle_accelerator(row["type"], None)
+            assert (acc_id or "CPU") == row["accelerator"]
+    by_key = {(row["provider"], row["type"]): row for row in rows}
+    assert by_key[("kaggle", "T4")]["accelerator"] == "NvidiaTeslaT4"
+    assert by_key[("kaggle", "T4X2")]["accelerator"] == "NvidiaTeslaT4"
