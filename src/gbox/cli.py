@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from sys import float_info
@@ -85,6 +86,7 @@ app.add_typer(config_app, name="config")
 console = Console()
 err_console = Console(stderr=True)
 _ANSI_CTRL_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|[\x00-\x1f\x7f]")
+_KAGGLE_POLL_RE = re.compile(r"^Kaggle status \(([^)]*)\): (.*)$")
 
 
 def _safe_cell(value: object) -> str:
@@ -107,6 +109,81 @@ def _format_age(iso_ts: object) -> str:
         return f"{secs // 3600}h {(secs % 3600) // 60}m"
     except (ValueError, OverflowError, OSError):
         return "?"
+
+
+def _elapsed_label(seconds: float) -> str:
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    return f"{total // 60}m {total % 60:02d}s"
+
+
+def _compact_waited(text: str) -> str:
+    match = re.fullmatch(r"(\d+)m(\d\d)s(?:/(\d+)m(\d\d)s)?", text.replace(" ", ""))
+    if not match:
+        return text.replace(" ", "")
+    waited_min, waited_sec = int(match.group(1)), int(match.group(2))
+    waited = f"{waited_min}m{waited_sec}s" if waited_min else f"{waited_sec}s"
+    if match.group(3) is None:
+        return waited
+    total_min, total_sec = int(match.group(3)), int(match.group(4))
+    if total_min and total_sec:
+        total = f"{total_min}m{total_sec}s"
+    elif total_min:
+        total = f"{total_min}m"
+    else:
+        total = f"{total_sec}s"
+    return f"{waited}/{total}"
+
+
+class _AcquisitionLog:
+    """Append-only step tree for box acquisition; lines are never overwritten."""
+
+    def __init__(self, title: str) -> None:
+        self._start = time.monotonic()
+        self._phases: set[str] = set()
+        self._last_detail: str | None = None
+        self._last_detail_at = self._start
+        self._finished = False
+        self._print(f"[bold cyan]{escape(title)}...[/bold cyan]")
+
+    def _print(self, line: str) -> None:
+        try:
+            console.print(line)
+        except OSError:
+            pass
+
+    def update(self, message: str) -> None:
+        msg = message.strip()
+        if not msg or self._finished:
+            return
+        now = time.monotonic()
+        poll = _KAGGLE_POLL_RE.match(msg)
+        if poll:
+            detail = poll.group(2).strip()
+            if detail == self._last_detail and now - self._last_detail_at < 30.0:
+                return
+            self._last_detail = detail
+            self._last_detail_at = now
+            self._print(
+                f"│   └─ {_safe_cell(redact_secrets(detail))} [dim](waited {_safe_cell(_compact_waited(poll.group(1)))})[/dim]"
+            )
+            return
+        if msg in self._phases:
+            return
+        self._phases.add(msg)
+        self._last_detail = None
+        self._print(f"├─ [+{_elapsed_label(now - self._start)}] {_safe_cell(redact_secrets(msg))}")
+
+    def finish(self, ok: bool) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        label = _elapsed_label(time.monotonic() - self._start)
+        if ok:
+            self._print(f"└─ [+{label}] Done in {label}")
+        else:
+            self._print(f"└─ [+{label}] Failed after {label}")
 
 
 def _version_callback(show: bool) -> None:
@@ -200,6 +277,7 @@ def up(
     if gpu is None and tpu is None:
         gpu = cfg.default_colab_gpu if prov == "colab" else cfg.default_kaggle_gpu
 
+    acq: _AcquisitionLog | None = None
     try:
         eff_transport = ((cfg.default_transport or "auto") if transport is None else transport).strip().lower()
         transports = VALID_TRANSPORTS - {"colab"} if prov == "kaggle" else VALID_TRANSPORTS
@@ -240,34 +318,31 @@ def up(
             )
             raise typer.Exit(1)
 
-        with console.status(f"[bold cyan]Spawning {prov} box '{box_name}'...[/bold cyan]") as spinner:
-            def _update(msg: str) -> None:
-                spinner.update(f"[bold cyan]{msg}[/bold cyan]")
-
-            if prov == "colab":
-                record = spawn_colab(
-                    name=box_name,
-                    cfg=cfg,
-                    gpu=gpu,
-                    tpu=tpu,
-                    high_mem=high_mem,
-                    transport=eff_transport,
-                    install_rex=not no_rex,
-                    on_status=_update,
-                )
-            else:
-                record = spawn_kaggle(
-                    name=box_name,
-                    cfg=cfg,
-                    gpu=gpu,
-                    tpu=tpu,
-                    transport=eff_transport,
-                    install_rex=not no_rex,
-                    max_hours=eff_hours,
-                    idle_mins=eff_idle,
-                    boot_timeout=eff_timeout,
-                    on_status=_update,
-                )
+        acq = _AcquisitionLog(f"Spawning {prov} box '{box_name}'")
+        if prov == "colab":
+            record = spawn_colab(
+                name=box_name,
+                cfg=cfg,
+                gpu=gpu,
+                tpu=tpu,
+                high_mem=high_mem,
+                transport=eff_transport,
+                install_rex=not no_rex,
+                on_status=acq.update,
+            )
+        else:
+            record = spawn_kaggle(
+                name=box_name,
+                cfg=cfg,
+                gpu=gpu,
+                tpu=tpu,
+                transport=eff_transport,
+                install_rex=not no_rex,
+                max_hours=eff_hours,
+                idle_mins=eff_idle,
+                boot_timeout=eff_timeout,
+                on_status=acq.update,
+            )
     except (
         ColabError,
         KaggleError,
@@ -276,12 +351,22 @@ def up(
         subprocess.SubprocessError,
         OSError,
     ) as exc:
+        if acq is not None:
+            acq.finish(ok=False)
         _print_error(exc)
         raise typer.Exit(1)
+    except BaseException:
+        if acq is not None:
+            acq.finish(ok=False)
+        raise
 
     try:
         upsert_box(record)
+        if acq is not None:
+            acq.finish(ok=True)
     except OSError as exc:
+        if acq is not None:
+            acq.finish(ok=False)
         _print_error(f"Could not save box state: {exc}")
         try:
             _, stopped, detail = _stop_one(record)
