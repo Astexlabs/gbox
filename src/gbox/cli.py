@@ -38,6 +38,8 @@ from gbox.config import (
 )
 from gbox.net import probe_ssh
 from gbox.providers.colab import (
+    COLAB_GPUS,
+    COLAB_TPUS,
     VALID_COLAB_GPUS,
     ColabError,
     require_colab_binary,
@@ -46,6 +48,9 @@ from gbox.providers.colab import (
     stop_colab,
 )
 from gbox.providers.kaggle import (
+    KAGGLE_ACCELERATORS,
+    KAGGLE_GPUS,
+    KAGGLE_TPUS,
     VALID_KAGGLE_GPUS,
     KaggleError,
     detect_kaggle_username,
@@ -138,7 +143,7 @@ def up(
         typer.Option(
             "--gpu",
             "-g",
-            help="GPU type (Colab: T4/L4/G4/A100/H100; Kaggle: T4/T4X2/P100; or CPU)",
+            help="GPU type (Colab: T4/L4/G4/A100/H100; Kaggle: T4/T4X2/P100 (retired upstream, substituted); or CPU)",
         ),
     ] = None,
     tpu: Annotated[
@@ -186,7 +191,9 @@ def up(
     """Spawn a new Colab or Kaggle box, configure SSH, and register it in Rex."""
     prov = provider.strip().lower()
     if prov not in {"colab", "kaggle"}:
-        err_console.print(f"[red]Unknown provider '{provider}'. Use 'colab' or 'kaggle'.[/red]")
+        err_console.print(
+            f"[red]Unknown provider '{_safe_cell(short_name(redact_secrets(provider)))}'. Use 'colab' or 'kaggle'.[/red]"
+        )
         raise typer.Exit(1)
 
     cfg = load_config()
@@ -384,6 +391,164 @@ def list_boxes(
         table.add_row(*row)
 
     console.print(table)
+
+
+def _gpu_rows(cfg: GboxConfig, prov: str | None) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    colab_default = cfg.default_colab_gpu.upper()
+    kaggle_default = {"NVIDIATESLAT4": "T4", "NVIDIATESLAP100": "P100"}.get(
+        cfg.default_kaggle_gpu.upper(), cfg.default_kaggle_gpu.upper()
+    )
+    if prov in {None, "colab"}:
+        for gpu in COLAB_GPUS:
+            rows.append(
+                {
+                    "provider": "colab",
+                    "type": gpu,
+                    "kind": "gpu",
+                    "flag": "--gpu",
+                    "accelerator": gpu,
+                    "is_default": colab_default == gpu,
+                    "example": f"gbox up colab --gpu {gpu}",
+                    "note": "",
+                }
+            )
+        rows.append(
+            {
+                "provider": "colab",
+                "type": "CPU",
+                "kind": "cpu",
+                "flag": "--gpu",
+                "accelerator": "CPU",
+                "is_default": colab_default == "CPU",
+                "example": "gbox up colab --gpu CPU",
+                "note": "",
+            }
+        )
+        for tpu in COLAB_TPUS:
+            rows.append(
+                {
+                    "provider": "colab",
+                    "type": tpu,
+                    "kind": "tpu",
+                    "flag": "--tpu",
+                    "accelerator": f"TPU-{tpu}",
+                    "is_default": False,
+                    "example": f"gbox up colab --tpu {tpu}",
+                    "note": "",
+                }
+            )
+    if prov in {None, "kaggle"}:
+        for gpu in KAGGLE_GPUS:
+            kind = "cpu" if gpu == "CPU" else "gpu"
+            rows.append(
+                {
+                    "provider": "kaggle",
+                    "type": gpu,
+                    "kind": kind,
+                    "flag": "--gpu",
+                    "accelerator": KAGGLE_ACCELERATORS.get(gpu, gpu),
+                    "is_default": kaggle_default == gpu,
+                    "example": f"gbox up kaggle --gpu {gpu}",
+                    "note": "Retired upstream; sessions run on a replacement GPU" if gpu == "P100" else "",
+                }
+            )
+        for tpu in KAGGLE_TPUS:
+            rows.append(
+                {
+                    "provider": "kaggle",
+                    "type": tpu,
+                    "kind": "tpu",
+                    "flag": "--tpu",
+                    "accelerator": KAGGLE_ACCELERATORS.get(tpu, tpu),
+                    "is_default": False,
+                    "example": f"gbox up kaggle --tpu {tpu}",
+                    "note": "",
+                }
+            )
+    return rows
+
+
+@app.command()
+def gpus(
+    provider: Annotated[
+        Optional[str],
+        typer.Argument(help="Optional provider: 'colab' or 'kaggle' (both if omitted)"),
+    ] = None,
+    json_out: Annotated[
+        bool, typer.Option("--json", help="Output available GPU types as JSON")
+    ] = False,
+) -> None:
+    """List canonical GPU, TPU, and CPU types accepted by `gbox up` for Colab and Kaggle."""
+    if provider is None:
+        prov = None
+    else:
+        prov = provider.strip().lower()
+        if prov not in {"colab", "kaggle"}:
+            err_console.print(
+                f"[red]Unknown provider '{_safe_cell(short_name(redact_secrets(provider)))}'. Use 'colab' or 'kaggle'.[/red]"
+            )
+            raise typer.Exit(1)
+
+    cfg = load_config()
+    rows = _gpu_rows(cfg, prov)
+    if prov in {None, "colab"} and not any(
+        row["provider"] == "colab" and row["is_default"] for row in rows
+    ):
+        err_console.print(
+            f"[yellow]Warning:[/yellow] default_colab_gpu '{_safe_cell(short_name(redact_secrets(cfg.default_colab_gpu)))}' "
+            "is not a supported type; run 'gbox config set default_colab_gpu <type>' or see 'gbox gpus colab'."
+        )
+    if prov in {None, "kaggle"} and not any(
+        row["provider"] == "kaggle" and row["is_default"] for row in rows
+    ):
+        err_console.print(
+            f"[yellow]Warning:[/yellow] default_kaggle_gpu '{_safe_cell(short_name(redact_secrets(cfg.default_kaggle_gpu)))}' "
+            "is not a supported type; run 'gbox config set default_kaggle_gpu <type>' or see 'gbox gpus kaggle'."
+        )
+    if json_out:
+        typer.echo(json.dumps(rows, indent=2, allow_nan=False))
+        return
+
+    table = Table(title="Available GPU & TPU Types")
+    table.add_column("Provider", style="bold cyan", no_wrap=True)
+    table.add_column("Type", style="magenta", no_wrap=True)
+    table.add_column("Kind", no_wrap=True)
+    table.add_column("Flag", no_wrap=True)
+    table.add_column("Accelerator", no_wrap=True)
+    table.add_column("Default", no_wrap=True)
+    table.add_column("Note", overflow="fold")
+    for row in rows:
+        table.add_row(
+            _safe_cell(row["provider"]),
+            _safe_cell(row["type"]),
+            _safe_cell(row["kind"]),
+            _safe_cell(row["flag"]),
+            _safe_cell(row["accelerator"]),
+            "[green]yes[/green]" if row["is_default"] else "[dim]-[/dim]",
+            _safe_cell(row["note"]) if row["note"] else "[dim]-[/dim]",
+        )
+    console.print(table)
+    console.print(
+        "[dim]Canonical types accepted by `gbox up`. Live capacity varies by provider and account; "
+        "run `gbox usage` for current quota.[/dim]"
+    )
+    examples: list[str] = []
+    if prov in {None, "colab"}:
+        colab_default_row = next(
+            (row for row in rows if row["provider"] == "colab" and row["is_default"]), None
+        )
+        examples.append(
+            str(colab_default_row["example"]) if colab_default_row else "gbox up colab --gpu T4"
+        )
+    if prov in {None, "kaggle"}:
+        kaggle_default_row = next(
+            (row for row in rows if row["provider"] == "kaggle" and row["is_default"]), None
+        )
+        examples.append(
+            str(kaggle_default_row["example"]) if kaggle_default_row else "gbox up kaggle --gpu T4"
+        )
+    console.print("Examples: " + " · ".join(examples))
 
 
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
@@ -747,10 +912,15 @@ def usage(
     ] = None,
 ) -> None:
     """Show current compute quota and usage for Google Colab and Kaggle."""
-    prov = provider.strip().lower() if provider else None
-    if prov and prov not in {"colab", "kaggle"}:
-        err_console.print(f"[red]Unknown provider '{provider}'. Use 'colab' or 'kaggle'.[/red]")
-        raise typer.Exit(1)
+    if provider is None:
+        prov = None
+    else:
+        prov = provider.strip().lower()
+        if prov not in {"colab", "kaggle"}:
+            err_console.print(
+                f"[red]Unknown provider '{_safe_cell(short_name(redact_secrets(provider)))}'. Use 'colab' or 'kaggle'.[/red]"
+            )
+            raise typer.Exit(1)
 
     want_colab = prov in {None, "colab"}
     want_kaggle = prov in {None, "kaggle"}
