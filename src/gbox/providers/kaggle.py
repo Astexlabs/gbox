@@ -111,6 +111,60 @@ def _run_kaggle(args: list[str], *, timeout: float = 120.0, check: bool = True) 
     return proc
 
 
+def _parse_kaggle_quota(text: str, kind: str) -> tuple[str, str] | None:
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[0].upper() == kind.upper():
+            return parts[2], parts[4]
+    return None
+
+
+def _fetch_kaggle_quota(kind: str) -> tuple[str, str] | None:
+    try:
+        proc = _run_kaggle(["quota"], check=False, timeout=20.0)
+        if proc.returncode != 0:
+            return None
+        return _parse_kaggle_quota(proc.stdout or proc.stderr or "", kind)
+    except (KaggleError, OSError, subprocess.SubprocessError, AttributeError, ValueError):
+        return None
+
+
+def _fetch_kaggle_log_tail(kernel_ref: str) -> str:
+    try:
+        proc = _run_kaggle(["kernels", "logs", kernel_ref], check=False, timeout=30.0)
+    except Exception:
+        return ""
+    return redact_secrets((proc.stdout or proc.stderr or "").strip()[-1200:])
+
+
+def _quota_is_zero(remaining: str) -> bool:
+    match = re.search(r"[0-9]*\.?[0-9]+", remaining)
+    return bool(match) and float(match.group()) == 0.0
+
+
+def _kaggle_wait_hint(last_state: str, name: str) -> tuple[str, str]:
+    state = last_state.upper()
+    if "QUEUED" in state:
+        return (
+            "the kernel stayed queued — Kaggle GPU capacity or weekly quota is the usual bottleneck (see `gbox usage kaggle` for remaining hours)",
+            f"retry with `gbox up kaggle {name}`, raise --timeout, or switch GPU (`gbox gpus kaggle`, e.g. `--gpu T4X2`)",
+        )
+    if "RUNNING" in state:
+        return (
+            "the kernel started but its bootstrap/tunnel never signalled ready — the logs below show where it stopped",
+            f"retry with `gbox up kaggle {name}`; if it repeats, fix the bootstrap cause shown in the logs",
+        )
+    if not last_state.strip():
+        return (
+            "Kaggle never reported a status for this kernel — a credentials or visibility problem is likely (see `gbox doctor`, or re-run `kaggle auth login`)",
+            f"fix auth, then retry with `gbox up kaggle {name}`",
+        )
+    return (
+        "the kernel did not become ready in time — the logs below may show why",
+        f"retry with `gbox up kaggle {name}`",
+    )
+
+
 def parse_kaggle_log_markers(log_text: str) -> dict[str, str]:
     """Extract GBOX_READY_* markers from Kaggle kernel logs."""
     markers: dict[str, str] = {}
@@ -196,6 +250,20 @@ def spawn_kaggle(
         "model_sources": [],
     }
 
+    if enable_gpu or enable_tpu:
+        kind = "TPU" if enable_tpu else "GPU"
+        quota = _fetch_kaggle_quota(kind)
+        if quota is not None:
+            remaining, refresh_at = quota
+            if _quota_is_zero(remaining):
+                raise KaggleError(
+                    f"Kaggle {kind} quota exhausted: {remaining} remaining (refreshes {refresh_at}).\n"
+                    f"Likely cause: weekly {kind} hours are used up, so new kernels queue instead of starting.\n"
+                    f"Try: wait for the refresh, run a CPU box (`gbox up kaggle {name} --gpu CPU`), "
+                    f"or use Colab (`gbox up colab {name}`). See `gbox usage kaggle` for current quota."
+                )
+            status(f"Kaggle {kind} quota: {remaining} remaining (refreshes {refresh_at})")
+
     with tempfile.TemporaryDirectory(prefix=f"gbox-kaggle-{name}-") as tmpdir:
         tmp_path = Path(tmpdir)
         (tmp_path / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
@@ -238,9 +306,13 @@ def spawn_kaggle(
                     or "kernelworkerstatus.cancel" in lowered
                     or "kernelworkerstatus.complete" in lowered
                 ):
-                    logs_proc = _run_kaggle(["kernels", "logs", kernel_ref], check=False, timeout=30.0)
-                    tail = redact_secrets((logs_proc.stdout or logs_proc.stderr or "")[-1200:])
-                    raise KaggleError(f"Kaggle kernel '{kernel_ref}' ended unexpectedly: {st_out}\n--- Logs ---\n{tail}")
+                    tail = _fetch_kaggle_log_tail(kernel_ref)
+                    raise KaggleError(
+                        f"Kaggle kernel '{kernel_ref}' ended unexpectedly: {st_out}\n"
+                        f"The kernel was rolled back (delete attempted) after this failure.\n"
+                        f"Try: retry with `gbox up kaggle {name}`; if it ends again, the logs below show the bootstrap error.\n"
+                        f"--- Logs ---\n{tail or '(no logs captured)'}"
+                    )
             elif last_state:
                 status(f"Kaggle status ({elapsed_str}): {last_state}")
 
@@ -259,9 +331,16 @@ def spawn_kaggle(
 
             time.sleep(2.0)
         else:
+            tail = _fetch_kaggle_log_tail(kernel_ref)
+            cause, try_hint = _kaggle_wait_hint(last_state, name)
             raise KaggleError(
-                f"Timed out after {boot_timeout}s waiting for Kaggle kernel '{kernel_ref}' to become ready. "
-                f"Check status with `kaggle kernels status {kernel_ref}`."
+                f"Timed out after {boot_timeout}s waiting for Kaggle kernel '{kernel_ref}' to become ready.\n"
+                f"Last Kaggle status: {last_state or 'never reported'}\n"
+                f"Likely cause: {cause}\n"
+                f"Try: {try_hint}\n"
+                f"The kernel was rolled back (delete attempted) after this failure, so "
+                f"`kaggle kernels status {kernel_ref}` will not find it.\n"
+                + (f"--- Logs (tail) ---\n{tail}" if tail else "--- Logs (tail) ---\n(no logs captured)")
             )
 
         tunnel_hostname = markers.get("GBOX_READY_SSH_CF", "")
