@@ -38,6 +38,8 @@ KAGGLE_ACCELERATORS: dict[str, str] = {
 }
 VALID_KAGGLE_TPUS = {"TPU", "V5E8", "TPUV5E8"}
 VALID_KAGGLE_GPUS = (set(KAGGLE_ACCELERATORS) - VALID_KAGGLE_TPUS) | {"CPU"}
+KAGGLE_GPUS: tuple[str, ...] = ("T4", "T4X2", "P100", "CPU")
+KAGGLE_TPUS: tuple[str, ...] = ("V5E8",)
 
 
 class KaggleError(RuntimeError):

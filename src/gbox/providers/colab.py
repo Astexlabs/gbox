@@ -23,8 +23,10 @@ from gbox.ssh_config import (
     upsert_ssh_block,
 )
 
-VALID_COLAB_GPUS = {"T4", "L4", "G4", "A100", "H100"}
-VALID_COLAB_TPUS = {"v5e1", "v6e1"}
+COLAB_GPUS: tuple[str, ...] = ("T4", "L4", "G4", "A100", "H100")
+COLAB_TPUS: tuple[str, ...] = ("v5e1", "v6e1")
+VALID_COLAB_GPUS = set(COLAB_GPUS)
+VALID_COLAB_TPUS = set(COLAB_TPUS)
 
 
 class ColabError(RuntimeError):
