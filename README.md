@@ -59,7 +59,8 @@ Then `gbox` automatically enrolls:
 | `gbox stop <name> \| --all` | Stop remote box and clean up local SSH + Rex entries |
 | `gbox config show\|set\|unset` | Manage defaults (`ssh_key`, `tailscale_auth_key`, `rex_channel`, etc.) |
 | `gbox doctor` | Verify `rex`, `colab`, `kaggle`, `cloudflared`, and SSH keys |
+| `gbox update [--check]` | Check for a newer gbox and update in place via uv (`--check` = check only) |
 
 ## Updates
 
-After significant commands (`up`, `stop`, `prune --yes`, `config set/unset`) finish, gbox silently checks — at most once a day — whether a newer version exists on `main`. If one does, it updates itself in the background with `uv tool install --force` and shows a small `auto updating gbox…` loader on your terminal; the change takes effect on your next run. Nothing runs after read-only commands. Opt out with `GBOX_DISABLE_UPDATE_CHECK=1`.
+Run `gbox update` anytime to check and install immediately (`gbox update --check` only checks). Otherwise, after significant commands (`up`, `stop`, `prune --yes`, `config set/unset`) finish, gbox silently checks — at most once a day — whether a newer version exists on `main`. If one does, it updates itself in the background with `uv tool install --force` and shows a small `auto updating gbox…` loader on your terminal; the change takes effect on your next run. Nothing runs after read-only commands. Opt out with `GBOX_DISABLE_UPDATE_CHECK=1`.
