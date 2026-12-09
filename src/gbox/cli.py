@@ -8,11 +8,13 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from sys import float_info
-from typing import Annotated, Optional
+from typing import Annotated, Callable, Optional
 
 import typer
 from rich.console import Console
@@ -20,7 +22,7 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from gbox import __version__
+from gbox import __version__, updater
 from gbox.config import (
     CONFIG_FILE,
     VALID_TRANSPORTS,
@@ -184,6 +186,68 @@ class _AcquisitionLog:
             self._print(f"└─ [+{label}] Done in {label}")
         else:
             self._print(f"└─ [+{label}] Failed after {label}")
+
+
+def _maybe_autoupdate() -> None:
+    try:
+        if not updater.should_check():
+            return
+        subprocess.Popen(
+            [sys.executable, "-m", "gbox.cli", "_autoupdate"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, ValueError):
+        pass
+
+
+def _start_update_loader(latest: str) -> Callable[[bool, str | None], None]:
+    try:
+        tty = open("/dev/tty", "w", encoding="utf-8")
+    except OSError:
+        return lambda _ok, _ver: None
+    stop = threading.Event()
+    frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def spin() -> None:
+        index = 0
+        while not stop.is_set():
+            try:
+                tty.write(f"\r\x1b[2K{frames[index % len(frames)]} auto updating gbox to {latest}…")
+                tty.flush()
+            except OSError:
+                return
+            index += 1
+            stop.wait(0.12)
+
+    thread = threading.Thread(target=spin, daemon=True)
+    thread.start()
+
+    def finish(ok: bool, _ver: str | None) -> None:
+        stop.set()
+        thread.join(timeout=2)
+        try:
+            if ok:
+                tty.write(f"\r\x1b[2K✓ gbox updated to {latest} — takes effect on next run\n")
+            else:
+                tty.write(
+                    f"\r\x1b[2K✗ auto-update failed — update manually with: uv tool install --force {updater.UPDATE_REPO_URL}\n"
+                )
+            tty.flush()
+            tty.close()
+        except OSError:
+            pass
+
+    return finish
+
+
+@app.command("_autoupdate", hidden=True)
+def _autoupdate() -> None:
+    try:
+        updater.check_and_update(current_version=__version__, on_update_start=_start_update_loader)
+    except Exception:
+        pass
 
 
 def _version_callback(show: bool) -> None:
@@ -410,6 +474,7 @@ def up(
     lines.append(f"  [cyan]Teardown:[/cyan]   gbox stop {record.name}")
 
     console.print(Panel("\n".join(lines), title="gbox up", border_style="green"))
+    _maybe_autoupdate()
 
 
 @app.command("ls")
@@ -752,6 +817,7 @@ def stop(
 
     if had_error:
         raise typer.Exit(1)
+    _maybe_autoupdate()
 
 
 @app.command()
@@ -800,9 +866,13 @@ def prune(
         with ThreadPoolExecutor(max_workers=min(6, len(stale))) as pool:
             results = list(pool.map(_stop_one, stale))
 
+    pruned = 0
     for rec, _ok, _detail in results:
         remove_box(rec.name)
+        pruned += 1
         console.print(f"[yellow]Pruned '{escape(short_name(rec.name))}'.[/yellow]")
+    if pruned:
+        _maybe_autoupdate()
 
 
 @app.command()
@@ -910,6 +980,7 @@ def config_set(
     else:
         shown = "***" if key == "tailscale_auth_key" else escape(str(typed_val))
         console.print(f"[green]Set {key} = {shown}[/green]")
+    _maybe_autoupdate()
 
 
 @config_app.command("unset")
@@ -926,6 +997,7 @@ def config_unset(
     setattr(cfg, key, default_val)
     _save_config_or_exit(cfg)
     console.print(f"[green]Reset {key} to default ({default_val!r})[/green]")
+    _maybe_autoupdate()
 
 
 def _save_config_or_exit(cfg: GboxConfig) -> None:
