@@ -218,7 +218,7 @@ export default function RexInstallerDemo() {
         return {
           icon: "✓",
           tone: "green",
-          text: "gbox is ready · run `gbox up colab --gpu T4 --open`",
+          text: "gbox is ready · run `gbox colab spawn --gpu T4 --open`",
         };
     }
   })();

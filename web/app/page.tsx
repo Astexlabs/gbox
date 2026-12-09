@@ -158,28 +158,28 @@ export default function Page() {
                 <span className="code-prompt" aria-hidden="true">
                   ${" "}
                 </span>
-                <span className="code-command">gbox</span> up colab{" "}
+                <span className="code-command">gbox</span> colab spawn{" "}
                 <span className="code-option">--gpu</span> T4
               </span>
               <span className="code-line">
                 <span className="code-prompt" aria-hidden="true">
                   ${" "}
                 </span>
-                <span className="code-command">gbox</span> ls{" "}
+                <span className="code-command">gbox</span> box ls{" "}
                 <span className="code-option">--check</span>
               </span>
               <span className="code-line">
                 <span className="code-prompt" aria-hidden="true">
                   ${" "}
                 </span>
-                <span className="code-command">gbox</span> ssh my-box{" "}
+                <span className="code-command">gbox</span> box ssh my-box{" "}
                 <span className="code-option">--</span> nvidia-smi
               </span>
               <span className="code-line">
                 <span className="code-prompt" aria-hidden="true">
                   ${" "}
                 </span>
-                <span className="code-command">gbox</span> stop my-box
+                <span className="code-command">gbox</span> box rm my-box
               </span>
             </code>
           </pre>
@@ -277,14 +277,14 @@ export default function Page() {
                 <span className="code-prompt" aria-hidden="true">
                   ${" "}
                 </span>
-                <span className="code-command">gbox</span> up kaggle{" "}
+                <span className="code-command">gbox</span> kaggle spawn{" "}
                 <span className="code-option">--gpu</span> T4
               </span>
               <span className="code-line">
                 <span className="code-prompt" aria-hidden="true">
                   ${" "}
                 </span>
-                <span className="code-command">gbox</span> stop kaggle-t4-abc123
+                <span className="code-command">gbox</span> box rm kaggle-t4-abc123
               </span>
             </code>
           </pre>
