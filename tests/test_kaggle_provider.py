@@ -77,15 +77,15 @@ def test_parse_kaggle_quota() -> None:
         (
             'tester/gbox-test-box has status "KernelWorkerStatus.QUEUED"',
             "stayed queued",
-            "gbox up kaggle test-box",
+            "gbox kaggle spawn test-box",
         ),
         (
             'tester/gbox-test-box has status "KernelWorkerStatus.RUNNING"',
             "never signalled ready",
-            "gbox up kaggle test-box",
+            "gbox kaggle spawn test-box",
         ),
-        ("", "never reported a status", "gbox up kaggle test-box"),
-        ('tester/gbox-test-box has status "KernelWorkerStatus.PENDING"', "did not become ready", "gbox up kaggle test-box"),
+        ("", "never reported a status", "gbox kaggle spawn test-box"),
+        ('tester/gbox-test-box has status "KernelWorkerStatus.PENDING"', "did not become ready", "gbox kaggle spawn test-box"),
     ],
 )
 def test_kaggle_wait_hint(last_state: str, cause_fragment: str, try_fragment: str) -> None:
@@ -102,8 +102,8 @@ def test_spawn_kaggle_quota_exhausted_fails_before_push(
         kp.spawn_kaggle(name="test-box", cfg=cfg, gpu="T4")
     msg = str(caught.value)
     assert "Kaggle GPU quota exhausted: 0.00h remaining" in msg
-    assert "gbox usage kaggle" in msg
-    assert "gbox up kaggle test-box --gpu CPU" in msg
+    assert "gbox kaggle usage" in msg
+    assert "gbox kaggle spawn test-box --gpu CPU" in msg
     assert not any(args[:2] == ["kernels", "push"] for args in calls)
 
 
@@ -123,7 +123,7 @@ def test_spawn_kaggle_timeout_keeps_original_error_with_hints(
     assert "Last Kaggle status: never reported" in msg
     assert "rolled back (delete attempted)" in msg
     assert "`kaggle kernels status tester/gbox-test-box` will not find it" in msg
-    assert "gbox up kaggle test-box" in msg
+    assert "gbox kaggle spawn test-box" in msg
     assert "[gbox] waiting for tunnel" in msg
     assert "Check status with" not in msg
     assert any(
@@ -143,7 +143,7 @@ def test_spawn_kaggle_timeout_reports_queued_state(
     msg = str(caught.value)
     assert 'Last Kaggle status: tester/gbox-test-box has status "KernelWorkerStatus.QUEUED"' in msg
     assert "stayed queued" in msg
-    assert "gbox usage kaggle" in msg
+    assert "gbox kaggle usage" in msg
 
 
 def test_spawn_kaggle_timeout_survives_logs_fetch_failure(

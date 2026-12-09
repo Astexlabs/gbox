@@ -1,6 +1,7 @@
 """Regression tests for CLI validation, recovery, and output."""
 
 import json
+import re
 import subprocess
 from functools import partial
 from pathlib import Path
@@ -378,7 +379,13 @@ def test_gpus_rejects_unknown_provider(provider: str) -> None:
 def test_gpus_appears_in_help() -> None:
     result = runner.invoke(cli.app, ["--help"])
     assert result.exit_code == 0, result.output
-    assert "gpus" in result.stdout
+    for group in ("kaggle", "colab", "box"):
+        assert group in result.stdout
+    provider_help = runner.invoke(cli.app, ["kaggle", "--help"])
+    assert provider_help.exit_code == 0, provider_help.output
+    assert "gpus" in provider_help.stdout
+    assert "spawn" in provider_help.stdout
+    assert "usage" in provider_help.stdout
 
 
 @pytest.mark.parametrize(
@@ -487,6 +494,28 @@ def test_gpus_describes_canonical_types() -> None:
     assert "canonical" in help_result.stdout.lower()
 
 
+def test_kaggle_gpus_footer_names_kaggle_spawn() -> None:
+    result = runner.invoke(cli.app, ["kaggle", "gpus"])
+    assert result.exit_code == 0, result.output
+    assert "`gbox kaggle spawn`" in result.stdout
+    assert "`gbox spawn`" not in result.stdout
+
+
+def test_colab_gpus_footer_names_colab_spawn() -> None:
+    result = runner.invoke(cli.app, ["colab", "gpus"])
+    assert result.exit_code == 0, result.output
+    assert "`gbox colab spawn`" in result.stdout
+    assert "`gbox spawn`" not in result.stdout
+
+
+def test_gpus_footer_names_both_provider_spawns() -> None:
+    result = runner.invoke(cli.app, ["gpus"])
+    assert result.exit_code == 0, result.output
+    assert "`gbox kaggle spawn`" in result.stdout
+    assert "`gbox colab spawn`" in result.stdout
+    assert "`gbox spawn`" not in result.stdout
+
+
 def test_up_help_mentions_p100_retired() -> None:
     result = runner.invoke(cli.app, ["up", "--help"])
     assert result.exit_code == 0, result.output
@@ -578,15 +607,15 @@ def test_gpus_examples_track_configured_default() -> None:
     write_config(default_colab_gpu="A100")
     result = runner.invoke(cli.app, ["gpus", "colab"])
     assert result.exit_code == 0, result.output
-    assert "gbox up colab --gpu A100" in result.stdout
-    assert "gbox up colab --gpu T4" not in result.stdout
+    assert "gbox colab spawn --gpu A100" in result.stdout
+    assert "gbox colab spawn --gpu T4" not in result.stdout
 
 
 def test_gpus_examples_use_canonical_kaggle_default() -> None:
     write_config(default_kaggle_gpu="nvidiateslat4")
     result = runner.invoke(cli.app, ["gpus", "kaggle"])
     assert result.exit_code == 0, result.output
-    assert "gbox up kaggle --gpu T4" in result.stdout
+    assert "gbox kaggle spawn --gpu T4" in result.stdout
     assert "--gpu nvidiateslat4" not in result.stdout.lower()
 
 
@@ -595,7 +624,7 @@ def test_gpus_examples_fall_back_without_default() -> None:
     result = runner.invoke(cli.app, ["gpus", "colab"])
     assert result.exit_code == 0, result.output
     assert "Warning" in result.stderr
-    assert "gbox up colab --gpu T4" in result.stdout
+    assert "gbox colab spawn --gpu T4" in result.stdout
 
 
 def test_gpus_catalog_matches_resolvers() -> None:
@@ -904,3 +933,215 @@ def test_update_install_failure_without_output(monkeypatch: pytest.MonkeyPatch) 
     assert result.exit_code == 1, result.output
     assert "Update failed" in result.stderr
     assert "exit 1" in result.stderr
+
+
+def test_kaggle_spawn_canonical_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawn = Mock(return_value=box("kaggle"))
+    monkeypatch.setattr(cli, "spawn_kaggle", spawn)
+    result = runner.invoke(cli.app, ["kaggle", "spawn", "test-box", "--gpu", "T4"])
+    assert result.exit_code == 0, result.output
+    assert spawn.call_args.kwargs["name"] == "test-box"
+    assert spawn.call_args.kwargs["gpu"] == "T4"
+    assert "Box ready:" in result.stdout
+    assert "gbox kaggle spawn" in result.stdout
+
+
+def test_colab_spawn_canonical_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawn = Mock(return_value=box())
+    monkeypatch.setattr(cli, "spawn_colab", spawn)
+    result = runner.invoke(cli.app, ["colab", "spawn", "test-box", "--gpu", "L4"])
+    assert result.exit_code == 0, result.output
+    assert spawn.call_args.kwargs["name"] == "test-box"
+    assert spawn.call_args.kwargs["gpu"] == "L4"
+    assert "Box ready:" in result.stdout
+
+
+def test_box_ls_rm_and_log_canonical_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    record = box("kaggle")
+    cli.upsert_box(record)
+    monkeypatch.setattr(cli, "stop_kaggle", Mock(return_value=(True, "")))
+    monkeypatch.setattr(cli, "fetch_kaggle_logs", Mock(return_value="hello-log-line"))
+
+    listed = runner.invoke(cli.app, ["box", "ls"])
+    assert listed.exit_code == 0, listed.output
+    assert record.name in listed.stdout
+
+    logged = runner.invoke(cli.app, ["box", "log", record.name])
+    assert logged.exit_code == 0, logged.output
+    assert "hello-log-line" in logged.stdout
+
+    removed = runner.invoke(cli.app, ["box", "rm", record.name])
+    assert removed.exit_code == 0, removed.output
+    assert cli.load_boxes() == {}
+
+
+def test_box_ssh_canonical_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    execvp = Mock(side_effect=OSError("missing"))
+    monkeypatch.setattr(cli.os, "execvp", execvp)
+    result = runner.invoke(cli.app, ["box", "ssh", "user@example.com", "uname"])
+    assert result.exit_code == 1, result.output
+    assert "Could not run ssh" in result.stderr
+
+
+def test_provider_gpus_and_usage_canonical_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    gpus = runner.invoke(cli.app, ["kaggle", "gpus", "--json"])
+    assert gpus.exit_code == 0, gpus.output
+    rows = json.loads(gpus.stdout)
+    assert rows
+    assert {row["provider"] for row in rows} == {"kaggle"}
+
+    monkeypatch.setattr(
+        cli,
+        "_query_kaggle_quota",
+        lambda: (
+            [
+                {
+                    "resource": "GPU",
+                    "used": "0.00h",
+                    "remaining": "30.00h",
+                    "total": "30.00h",
+                    "refreshAt": "2026-12-12",
+                }
+            ],
+            None,
+        ),
+    )
+    monkeypatch.setattr(
+        cli, "_query_colab_usage", Mock(side_effect=AssertionError("colab must not be queried"))
+    )
+    usage = runner.invoke(cli.app, ["kaggle", "usage"])
+    assert usage.exit_code == 0, usage.output
+    assert "Kaggle Weekly Quota" in usage.stdout
+    assert "30.00h" in usage.stdout
+
+
+@pytest.mark.parametrize("args", [["box", "rm", "--all", "somename"], ["stop", "--all", "somename"]])
+def test_rm_all_with_name_is_rejected(args: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    record = box()
+    cli.upsert_box(record)
+    stop = Mock(return_value=(True, ""))
+    monkeypatch.setattr(cli, "stop_colab", stop)
+    result = runner.invoke(cli.app, args)
+    assert result.exit_code == 1, result.output
+    assert "not both" in result.stderr
+    stop.assert_not_called()
+    assert cli.load_boxes() == {record.name: record}
+
+
+def test_rm_unknown_box_redacts_secret() -> None:
+    secret = "tskey-secretAAAA1111BBBB2222"
+    result = runner.invoke(cli.app, ["box", "rm", secret])
+    assert result.exit_code == 1, result.output
+    assert secret not in result.stderr
+    assert "tskey-[REDACTED]" in result.stderr
+
+
+def test_ssh_unknown_box_redacts_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    secret = "tskey-secretAAAA1111BBBB2222"
+    monkeypatch.setattr(cli.os, "execvp", Mock(side_effect=OSError("missing")))
+    result = runner.invoke(cli.app, ["box", "ssh", secret])
+    assert result.exit_code == 1, result.output
+    assert secret not in result.stderr
+    assert "tskey-[REDACTED]" in result.stderr
+
+
+def test_kaggle_spawn_canonical_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawn = Mock(return_value=box("kaggle"))
+    monkeypatch.setattr(cli, "spawn_kaggle", spawn)
+    result = runner.invoke(cli.app, [
+        "kaggle", "spawn", "test-box", "--gpu", "T4", "--transport", "cloudflared",
+        "--hours", "0.5", "--idle-mins", "5", "--timeout", "60", "--no-rex",
+    ])
+    assert result.exit_code == 0, result.output
+    kwargs = spawn.call_args.kwargs
+    assert kwargs["name"] == "test-box"
+    assert kwargs["gpu"] == "T4"
+    assert kwargs["transport"] == "cloudflared"
+    assert kwargs["max_hours"] == 0.5
+    assert kwargs["idle_mins"] == 5
+    assert kwargs["boot_timeout"] == 60
+    assert kwargs["install_rex"] is False
+
+
+def test_kaggle_spawn_rejects_invalid_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawn = Mock(return_value=box("kaggle"))
+    monkeypatch.setattr(cli, "spawn_kaggle", spawn)
+    result = runner.invoke(cli.app, ["kaggle", "spawn", "test-box", "--gpu", "H100"])
+    assert result.exit_code == 1, result.output
+    spawn.assert_not_called()
+
+
+def test_colab_spawn_high_mem(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawn = Mock(return_value=box())
+    monkeypatch.setattr(cli, "spawn_colab", spawn)
+    result = runner.invoke(cli.app, ["colab", "spawn", "test-box", "--high-mem"])
+    assert result.exit_code == 0, result.output
+    assert spawn.call_args.kwargs["high_mem"] is True
+
+
+def test_kaggle_spawn_high_mem_warns(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawn = Mock(return_value=box("kaggle"))
+    monkeypatch.setattr(cli, "spawn_kaggle", spawn)
+    result = runner.invoke(cli.app, ["kaggle", "spawn", "test-box", "--high-mem", "--gpu", "T4"])
+    assert result.exit_code == 0, result.output
+    assert "--high-mem" in result.stderr
+    spawn.assert_called_once()
+
+
+def test_kaggle_spawn_high_mem_note_precedes_invalid_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawn = Mock(return_value=box("kaggle"))
+    monkeypatch.setattr(cli, "spawn_kaggle", spawn)
+    result = runner.invoke(cli.app, ["kaggle", "spawn", "test-box", "--high-mem", "--gpu", "H100"])
+    assert result.exit_code == 1, result.output
+    assert "--high-mem applies to Colab only" in result.stderr
+    assert "Invalid --gpu" in result.stderr
+    spawn.assert_not_called()
+
+
+def test_colab_spawn_hours_note_precedes_invalid_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawn = Mock(return_value=box())
+    monkeypatch.setattr(cli, "spawn_colab", spawn)
+    result = runner.invoke(cli.app, ["colab", "spawn", "test-box", "--hours", "2", "--gpu", "BOGUS"])
+    assert result.exit_code == 1, result.output
+    assert "apply to Kaggle only" in result.stderr
+    assert "Invalid --gpu" in result.stderr
+    spawn.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("args", "argv"),
+    [
+        (["box", "rex", "mybox"], ["/bin/rex", "-S", "mybox", "ls"]),
+        (["box", "rex", "mybox", "pwd"], ["/bin/rex", "-S", "mybox", "pwd"]),
+    ],
+)
+def test_box_rex_argv(args: list[str], argv: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    execv = Mock()
+    monkeypatch.setattr(cli, "require_rex_binary", Mock(return_value="/bin/rex"))
+    monkeypatch.setattr(cli.os, "execv", execv)
+    result = runner.invoke(cli.app, args)
+    assert result.exit_code == 0, result.output
+    execv.assert_called_once_with("/bin/rex", argv)
+
+
+def test_colab_gpus_canonical() -> None:
+    result = runner.invoke(cli.app, ["colab", "gpus", "--json"])
+    assert result.exit_code == 0, result.output
+    rows = json.loads(result.stdout)
+    assert {row["provider"] for row in rows} == {"colab"}
+
+
+def test_colab_usage_canonical(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "_query_colab_usage", Mock(return_value=([("Balance", "10")], None)))
+    monkeypatch.setattr(
+        cli, "_query_kaggle_quota", Mock(side_effect=AssertionError("kaggle must not be queried"))
+    )
+    result = runner.invoke(cli.app, ["colab", "usage"])
+    assert result.exit_code == 0, result.output
+    assert "Google Colab Usage" in result.stdout
+
+
+def test_hidden_aliases_absent_from_top_help() -> None:
+    result = runner.invoke(cli.app, ["--help"])
+    assert result.exit_code == 0, result.output
+    assert not re.search(r"^\s*│\s+(up|ls|stop|logs|prune|gpus|ssh|rex)\s", result.stdout, re.MULTILINE)
