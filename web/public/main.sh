@@ -407,6 +407,7 @@ HAS_COLAB=0;       COLAB_VER="";      HAS_COLAB_AUTH=0
 HAS_KAGGLE=0;      KAGGLE_VER="";     HAS_KAGGLE_AUTH=0
 HAS_REX=0;         REX_INFO="";       REX_NEEDS_LINK=0
 HAS_TS=0;          HAS_TS_KEY=0
+AUTO_GBOX_TRIED=0
 
 detect_shell_rc() {
   local sh_name
@@ -684,7 +685,7 @@ get_next_required_step() {
     NEXT_REQ_ACT="ssh_gen"; NEXT_REQ_LABEL="Generate SSH key"
   elif [ "$HAS_CF" -eq 0 ] && [ "$HAS_TS_KEY" -eq 0 ]; then
     NEXT_REQ_ACT="cf_install"; NEXT_REQ_LABEL="Install cloudflared"
-  elif [ "$HAS_GBOX" -eq 0 ]; then
+  elif [ "$HAS_GBOX" -eq 0 ] && [ "$AUTO_GBOX_TRIED" -eq 0 ]; then
     NEXT_REQ_ACT="gbox_install"; NEXT_REQ_LABEL="Install gbox"
   fi
 }
@@ -739,6 +740,10 @@ rebuild_rows() {
   local n=0
   while [ "$n" -lt "${#NODE_NAMES[@]}" ]; do
     if [ "$n" -eq 8 ] && [ "$DEMO" -eq 0 ]; then
+      n=$((n + 1))
+      continue
+    fi
+    if [ "$n" -eq 3 ] && [ "$AUTO_GBOX_TRIED" -eq 1 ]; then
       n=$((n + 1))
       continue
     fi
@@ -830,9 +835,9 @@ rebuild_rows() {
           fi
           ;;
         8) # Acquisition (demo sandbox only)
-          add_action_row 8 "acq_kaggle_ok" "Preview: gbox up kaggle (queued, then ready)" "info" 0
-          add_action_row 8 "acq_kaggle_timeout" "Preview: gbox up kaggle (timeout failure)" "info" 0
-          add_action_row 8 "acq_colab_ok" "Preview: gbox up colab (tunnel fallback)" "info" 1
+          add_action_row 8 "acq_kaggle_ok" "Preview: gbox kaggle spawn (queued, then ready)" "info" 0
+          add_action_row 8 "acq_kaggle_timeout" "Preview: gbox kaggle spawn (timeout failure)" "info" 0
+          add_action_row 8 "acq_colab_ok" "Preview: gbox colab spawn (tunnel fallback)" "info" 1
           ;;
       esac
     fi
@@ -845,6 +850,9 @@ rebuild_rows() {
   ROW_LABEL+=("Finish setup")
   ROW_STATE+=("")
   ROW_IS_LAST+=(0)
+  if [ "$CURSOR" -ge "${#ROW_KIND[@]}" ]; then
+    CURSOR=$(( ${#ROW_KIND[@]} - 1 ))
+  fi
 }
 
 # ── Live Tree Renderer (Single Persistent In-Place View) ──────────────────────
@@ -1138,7 +1146,7 @@ demo_acquisition_preview() {
   print_line '  %s◆%s Mocked acquisition preview — demo sandbox, no network calls\n\n' "$HW3" "$RST"
   case "$kind" in
     acq_kaggle_ok)
-      print_line '  %s$ gbox up kaggle vpskg%s\n' "$HW2" "$RST"
+      print_line '  %s$ gbox kaggle spawn vpskg%s\n' "$HW2" "$RST"
       acq_print "$BOLD$HW2" "Spawning kaggle box 'vpskg'..." 0.6
       acq_print "$INK" "├─ [+0s] Kaggle GPU quota: 30.00h remaining (refreshes 2026-12-12T00:00:00+00:00)"
       acq_print "$INK" "├─ [+0s] Pushing private Kaggle kernel 'astexlabs/gbox-vpskg' (T4, cloudflared)..."
@@ -1152,11 +1160,11 @@ demo_acquisition_preview() {
       acq_print "$INK" "├─ [+1m52s] Registering 'vpskg' in Rex hosts..."
       acq_print "$GREEN$BOLD" "└─ [+1m52s] Done in 1m 52s" 0.5
       acq_print "$MUTED" "Box ready: vpskg (kaggle · T4 · cloudflared)" 0.3
-      acq_print "$MUTED" "SSH: ssh vpskg · teardown: gbox stop vpskg" 0.3
+      acq_print "$MUTED" "SSH: ssh vpskg · teardown: gbox box rm vpskg" 0.3
       STATUS_LINE="${GREEN}✓${RST} ${INK}Mocked acquisition finished — press enter on another preview to replay${RST}"
       ;;
     acq_kaggle_timeout)
-      print_line '  %s$ gbox up kaggle vpskg%s\n' "$HW2" "$RST"
+      print_line '  %s$ gbox kaggle spawn vpskg%s\n' "$HW2" "$RST"
       acq_print "$BOLD$HW2" "Spawning kaggle box 'vpskg'..." 0.6
       acq_print "$INK" "├─ [+0s] Kaggle GPU quota: 30.00h remaining (refreshes 2026-12-12T00:00:00+00:00)"
       acq_print "$INK" "├─ [+0s] Pushing private Kaggle kernel 'astexlabs/gbox-vpskg' (T4, cloudflared)..."
@@ -1170,15 +1178,15 @@ demo_acquisition_preview() {
       acq_print "$RED$BOLD" "└─ [+5m00s] Failed after 5m 00s" 0.5
       acq_print "$RED" "Error: Timed out after 300s waiting for Kaggle kernel 'astexlabs/gbox-vpskg' to become ready." 0.4
       acq_print "$RED" 'Last Kaggle status: astexlabs/gbox-vpskg has status "KernelWorkerStatus.QUEUED"' 0.3
-      acq_print "$RED" "Likely cause: the kernel stayed queued — Kaggle GPU capacity or weekly quota is the usual bottleneck (see \`gbox usage kaggle\` for remaining hours)" 0.3
-      acq_print "$RED" "Try: retry with \`gbox up kaggle vpskg\`, raise --timeout, or switch GPU (\`gbox gpus kaggle\`, e.g. \`--gpu T4X2\`)" 0.3
+      acq_print "$RED" "Likely cause: the kernel stayed queued — Kaggle GPU capacity or weekly quota is the usual bottleneck (see \`gbox kaggle usage\` for remaining hours)" 0.3
+      acq_print "$RED" "Try: retry with \`gbox kaggle spawn vpskg\`, raise --timeout, or switch GPU (\`gbox kaggle gpus\`, e.g. \`--gpu T4X2\`)" 0.3
       acq_print "$RED" "The kernel was rolled back (delete attempted) after this failure, so \`kaggle kernels status astexlabs/gbox-vpskg\` will not find it." 0.3
       acq_print "$MUTED" "--- Logs (tail) --- (no logs captured)" 0.3
       STATUS_LINE="${RED}✗${RST} ${INK}Mocked acquisition timed out — failure signals shown above${RST}"
       result=1
       ;;
     acq_colab_ok)
-      print_line '  %s$ gbox up colab demo1 --gpu T4%s\n' "$HW2" "$RST"
+      print_line '  %s$ gbox colab spawn demo1 --gpu T4%s\n' "$HW2" "$RST"
       acq_print "$BOLD$HW2" "Spawning colab box 'demo1'..." 0.6
       acq_print "$INK" "├─ [+0s] Creating Colab session 'demo1' (T4)..." 0.6
       acq_print "$INK" "├─ [+18s] Testing native Colab SSH on 'demo1'..."
@@ -1189,7 +1197,7 @@ demo_acquisition_preview() {
       acq_print "$INK" "├─ [+58s] Registering 'demo1' in Rex hosts..."
       acq_print "$GREEN$BOLD" "└─ [+58s] Done in 58s" 0.5
       acq_print "$MUTED" "Box ready: demo1 (colab · T4 · cloudflared)" 0.3
-      acq_print "$MUTED" "SSH: ssh demo1 · teardown: gbox stop demo1" 0.3
+      acq_print "$MUTED" "SSH: ssh demo1 · teardown: gbox box rm demo1" 0.3
       STATUS_LINE="${GREEN}✓${RST} ${INK}Mocked acquisition finished — press enter on another preview to replay${RST}"
       ;;
   esac
@@ -1659,6 +1667,23 @@ if [ "$LIVE" -eq 0 ]; then
   CURSOR=$(( ${#ROW_KIND[@]} - 1 ))
   render_tree
 else
+  if [ "$HAS_GBOX" -eq 0 ]; then
+    AUTO_GBOX_TRIED=1
+    rebuild_rows
+    if [ "$HAS_UV" -eq 0 ]; then
+      execute_action "uv_install" || true
+    fi
+    if [ "$HAS_UV" -eq 1 ] && [ "$HAS_PATH" -eq 0 ]; then
+      execute_action "uv_path" || true
+    fi
+    if [ "$HAS_UV" -eq 1 ]; then
+      execute_action "gbox_install" || true
+    fi
+    if [ "$HAS_GBOX" -eq 0 ]; then
+      AUTO_GBOX_TRIED=0
+    fi
+    rebuild_rows
+  fi
   while true; do
     render_tree
     while true; do
@@ -1797,10 +1822,10 @@ quick_start_row() {
 print_line '\n  %s╭%s╮%s\n' "$HW3" "$card_rule" "$RST"
 quick_start_row "gbox is ready." "" "$BOLD$INK"
 quick_start_row ""
-quick_start_row "gbox up colab mybox --gpu T4 --open" "# Colab GPU + Rex"
-quick_start_row "gbox up kaggle kbox --gpu T4" "# Kaggle (30m idle)"
+quick_start_row "gbox colab spawn mybox --gpu T4" "# Colab GPU + Rex"
+quick_start_row "gbox kaggle spawn kbox --gpu T4" "# Kaggle (30m idle)"
 quick_start_row "gbox usage" "# Check GPU quotas"
-quick_start_row "gbox ls --check" "# List & check"
-quick_start_row "gbox stop <name>" "# Clean teardown"
+quick_start_row "gbox box ls --check" "# List & check"
+quick_start_row "gbox box rm <name>" "# Clean teardown"
 print_line '  %s╰%s╯%s\n\n' "$HW3" "$card_rule" "$RST"
 exit "$setup_status"
