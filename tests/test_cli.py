@@ -726,3 +726,93 @@ def test_up_acquisition_log_finishes_on_keyboard_interrupt(
     assert result.exit_code == 130
     assert "Pushing private Kaggle kernel" in result.stdout
     assert "Failed after" in result.stdout
+
+
+def test_up_triggers_autoupdate_after_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "spawn_colab", Mock(return_value=box()))
+    trigger = Mock()
+    monkeypatch.setattr(cli, "_maybe_autoupdate", trigger)
+    result = runner.invoke(cli.app, ["up", "colab", "test-box"])
+    assert result.exit_code == 0, result.output
+    trigger.assert_called_once_with()
+
+
+def test_ls_does_not_trigger_autoupdate(monkeypatch: pytest.MonkeyPatch) -> None:
+    trigger = Mock()
+    monkeypatch.setattr(cli, "_maybe_autoupdate", trigger)
+    result = runner.invoke(cli.app, ["ls"])
+    assert result.exit_code == 0, result.output
+    trigger.assert_not_called()
+
+
+def test_stop_triggers_autoupdate_after_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    record = box()
+    cli.upsert_box(record)
+    monkeypatch.setattr(cli, "stop_colab", Mock(return_value=(True, "")))
+    trigger = Mock()
+    monkeypatch.setattr(cli, "_maybe_autoupdate", trigger)
+    result = runner.invoke(cli.app, ["stop", record.name])
+    assert result.exit_code == 0, result.output
+    trigger.assert_called_once_with()
+
+
+def test_config_set_triggers_autoupdate(monkeypatch: pytest.MonkeyPatch) -> None:
+    trigger = Mock()
+    monkeypatch.setattr(cli, "_maybe_autoupdate", trigger)
+    result = runner.invoke(cli.app, ["config", "set", "rex_channel", "stable"])
+    assert result.exit_code == 0, result.output
+    trigger.assert_called_once_with()
+
+
+def test_maybe_autoupdate_spawns_detached_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    popen = Mock()
+    monkeypatch.setattr(cli.updater, "should_check", lambda: True)
+    monkeypatch.setattr(cli.subprocess, "Popen", popen)
+    cli._maybe_autoupdate()
+    popen.assert_called_once_with(
+        [cli.sys.executable, "-m", "gbox.cli", "_autoupdate"],
+        stdin=cli.subprocess.DEVNULL,
+        stdout=cli.subprocess.DEVNULL,
+        stderr=cli.subprocess.DEVNULL,
+    )
+
+
+def test_maybe_autoupdate_skips_when_throttled(monkeypatch: pytest.MonkeyPatch) -> None:
+    popen = Mock()
+    monkeypatch.setattr(cli.updater, "should_check", lambda: False)
+    monkeypatch.setattr(cli.subprocess, "Popen", popen)
+    cli._maybe_autoupdate()
+    popen.assert_not_called()
+
+
+def test_maybe_autoupdate_swallows_spawn_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli.updater, "should_check", lambda: True)
+    monkeypatch.setattr(cli.subprocess, "Popen", Mock(side_effect=OSError("no spawn")))
+    cli._maybe_autoupdate()
+
+
+def test_autoupdate_worker_is_hidden_and_delegates(monkeypatch: pytest.MonkeyPatch) -> None:
+    help_result = runner.invoke(cli.app, ["--help"])
+    assert help_result.exit_code == 0, help_result.output
+    assert "_autoupdate" not in help_result.stdout
+
+    seen: dict[str, object] = {}
+
+    def fake_check_and_update(**kwargs):
+        seen.update(kwargs)
+        stop = kwargs["on_update_start"]("9.9.9")
+        stop(True, "9.9.9")
+        return "updated"
+
+    loader_started: list[str] = []
+
+    def fake_loader(latest: str):
+        loader_started.append(latest)
+        return lambda ok, ver: None
+
+    monkeypatch.setattr(cli.updater, "check_and_update", fake_check_and_update)
+    monkeypatch.setattr(cli, "_start_update_loader", fake_loader)
+    result = runner.invoke(cli.app, ["_autoupdate"])
+    assert result.exit_code == 0, result.output
+    assert seen["current_version"] == cli.__version__
+    assert loader_started == ["9.9.9"]
