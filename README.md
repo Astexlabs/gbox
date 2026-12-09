@@ -50,12 +50,15 @@ Then `gbox` automatically enrolls:
 
 | Command | Description |
 | --- | --- |
+| `gbox version` | Print gbox version (same as `gbox --version`) |
 | `gbox up <colab\|kaggle> [name]` | Spawn box with a persistent step-tree log, bootstrap `sshd` + `rex`, update `~/.ssh/config` & `rex hosts` |
 | `gbox gpus [colab\|kaggle] [--json]` | List canonical GPU/TPU/CPU types accepted by `gbox up` per provider (live quota: `gbox usage`) |
 | `gbox ls [--check]` | List managed boxes and optional live reachability |
 | `gbox ssh <name> [-- cmd]` | Open SSH shell or run a command on a box |
 | `gbox rex <name> [args...]` | Run `rex -S <name> ...` |
 | `gbox logs <name>` | View Kaggle kernel logs or Colab session status |
+| `gbox usage [colab\|kaggle]` | Show current compute quota and usage (both providers if omitted) |
+| `gbox prune [--yes]` | Remove expired/unreachable boxes (dry-run unless `--yes`) |
 | `gbox stop <name> \| --all` | Stop remote box and clean up local SSH + Rex entries |
 | `gbox config show\|set\|unset` | Manage defaults (`ssh_key`, `tailscale_auth_key`, `rex_channel`, etc.) |
 | `gbox doctor` | Verify `rex`, `colab`, `kaggle`, `cloudflared`, and SSH keys |
