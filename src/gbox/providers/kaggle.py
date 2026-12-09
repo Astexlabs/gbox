@@ -146,22 +146,22 @@ def _kaggle_wait_hint(last_state: str, name: str) -> tuple[str, str]:
     state = last_state.upper()
     if "QUEUED" in state:
         return (
-            "the kernel stayed queued — Kaggle GPU capacity or weekly quota is the usual bottleneck (see `gbox usage kaggle` for remaining hours)",
-            f"retry with `gbox up kaggle {name}`, raise --timeout, or switch GPU (`gbox gpus kaggle`, e.g. `--gpu T4X2`)",
+            "the kernel stayed queued — Kaggle GPU capacity or weekly quota is the usual bottleneck (see `gbox kaggle usage` for remaining hours)",
+            f"retry with `gbox kaggle spawn {name}`, raise --timeout, or switch GPU (`gbox kaggle gpus`, e.g. `--gpu T4X2`)",
         )
     if "RUNNING" in state:
         return (
             "the kernel started but its bootstrap/tunnel never signalled ready — the logs below show where it stopped",
-            f"retry with `gbox up kaggle {name}`; if it repeats, fix the bootstrap cause shown in the logs",
+            f"retry with `gbox kaggle spawn {name}`; if it repeats, fix the bootstrap cause shown in the logs",
         )
     if not last_state.strip():
         return (
             "Kaggle never reported a status for this kernel — a credentials or visibility problem is likely (see `gbox doctor`, or re-run `kaggle auth login`)",
-            f"fix auth, then retry with `gbox up kaggle {name}`",
+            f"fix auth, then retry with `gbox kaggle spawn {name}`",
         )
     return (
         "the kernel did not become ready in time — the logs below may show why",
-        f"retry with `gbox up kaggle {name}`",
+        f"retry with `gbox kaggle spawn {name}`",
     )
 
 
@@ -259,8 +259,8 @@ def spawn_kaggle(
                 raise KaggleError(
                     f"Kaggle {kind} quota exhausted: {remaining} remaining (refreshes {refresh_at}).\n"
                     f"Likely cause: weekly {kind} hours are used up, so new kernels queue instead of starting.\n"
-                    f"Try: wait for the refresh, run a CPU box (`gbox up kaggle {name} --gpu CPU`), "
-                    f"or use Colab (`gbox up colab {name}`). See `gbox usage kaggle` for current quota."
+                    f"Try: wait for the refresh, run a CPU box (`gbox kaggle spawn {name} --gpu CPU`), "
+                    f"or use Colab (`gbox colab spawn {name}`). See `gbox kaggle usage` for current usage."
                 )
             status(f"Kaggle {kind} quota: {remaining} remaining (refreshes {refresh_at})")
 
@@ -310,7 +310,7 @@ def spawn_kaggle(
                     raise KaggleError(
                         f"Kaggle kernel '{kernel_ref}' ended unexpectedly: {st_out}\n"
                         f"The kernel was rolled back (delete attempted) after this failure.\n"
-                        f"Try: retry with `gbox up kaggle {name}`; if it ends again, the logs below show the bootstrap error.\n"
+                        f"Try: retry with `gbox kaggle spawn {name}`; if it ends again, the logs below show the bootstrap error.\n"
                         f"--- Logs ---\n{tail or '(no logs captured)'}"
                     )
             elif last_state:

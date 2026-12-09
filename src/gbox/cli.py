@@ -84,6 +84,12 @@ app = typer.Typer(
 )
 config_app = typer.Typer(help="View and update gbox defaults.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
+box_app = typer.Typer(help="Manage spawned boxes.", no_args_is_help=True)
+app.add_typer(box_app, name="box")
+kaggle_app = typer.Typer(help="Kaggle provider commands.", no_args_is_help=True)
+app.add_typer(kaggle_app, name="kaggle")
+colab_app = typer.Typer(help="Colab provider commands.", no_args_is_help=True)
+app.add_typer(colab_app, name="colab")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -324,64 +330,70 @@ def update(
     console.print(f"[green]✓[/green] Updated gbox to {escape(latest)} — takes effect on next run.")
 
 
-@app.command()
-def up(
-    provider: Annotated[str, typer.Argument(help="Provider: 'colab' or 'kaggle'")],
-    name: Annotated[
-        Optional[str],
-        typer.Argument(help="Optional box name (auto-generated if omitted)"),
-    ] = None,
-    gpu: Annotated[
-        Optional[str],
-        typer.Option(
-            "--gpu",
-            "-g",
-            help="GPU type (Colab: T4/L4/G4/A100/H100; Kaggle: T4/T4X2/P100 (retired upstream, substituted); or CPU)",
-        ),
-    ] = None,
-    tpu: Annotated[
-        Optional[str],
-        typer.Option("--tpu", help="TPU type (Colab: v5e1/v6e1; Kaggle: v5e8)"),
-    ] = None,
-    high_mem: Annotated[
-        bool, typer.Option("--high-mem", help="Request high-RAM shape (Colab only)")
-    ] = False,
-    transport: Annotated[
-        Optional[str],
-        typer.Option(
-            "--transport", "-t", help="Transport: auto, tailscale, cloudflared, colab"
-        ),
-    ] = None,
-    no_rex: Annotated[
-        bool,
-        typer.Option(
-            "--no-rex", help="Skip installing/registering Superlogical Rex server"
-        ),
-    ] = False,
-    open_rex: Annotated[
-        bool,
-        typer.Option(
-            "--open",
-            help="Create a 'work' Rex session on the new box and bring Rex.app to front",
-        ),
-    ] = False,
-    hours: Annotated[
-        Optional[float],
-        typer.Option("--hours", help="Max keepalive duration in hours (Kaggle only, default: 8.0)"),
-    ] = None,
-    idle_mins: Annotated[
-        Optional[int],
-        typer.Option(
-            "--idle-mins",
-            help="Auto-shutdown Kaggle box after N idle minutes (0 to disable, default: 30)",
-        ),
-    ] = None,
-    timeout: Annotated[
-        Optional[int],
-        typer.Option("--timeout", help="Boot wait timeout in seconds (Kaggle only, default: 300)"),
-    ] = None,
+_BoxNameArgument = Annotated[
+    Optional[str],
+    typer.Argument(help="Optional box name (auto-generated if omitted)"),
+]
+_GpuOption = Annotated[
+    Optional[str],
+    typer.Option(
+        "--gpu",
+        "-g",
+        help="GPU type (Colab: T4/L4/G4/A100/H100; Kaggle: T4/T4X2/P100 (retired upstream, substituted); or CPU)",
+    ),
+]
+_TpuOption = Annotated[
+    Optional[str],
+    typer.Option("--tpu", help="TPU type (Colab: v5e1/v6e1; Kaggle: v5e8)"),
+]
+_HighMemOption = Annotated[
+    bool, typer.Option("--high-mem", help="Request high-RAM shape (Colab only)")
+]
+_TransportOption = Annotated[
+    Optional[str],
+    typer.Option("--transport", "-t", help="Transport: auto, tailscale, cloudflared, colab"),
+]
+_NoRexOption = Annotated[
+    bool,
+    typer.Option("--no-rex", help="Skip installing/registering Superlogical Rex server"),
+]
+_OpenRexOption = Annotated[
+    bool,
+    typer.Option(
+        "--open",
+        help="Create a 'work' Rex session on the new box and bring Rex.app to front",
+    ),
+]
+_HoursOption = Annotated[
+    Optional[float],
+    typer.Option("--hours", help="Max keepalive duration in hours (Kaggle only, default: 8.0)"),
+]
+_IdleMinsOption = Annotated[
+    Optional[int],
+    typer.Option(
+        "--idle-mins",
+        help="Auto-shutdown Kaggle box after N idle minutes (0 to disable, default: 30)",
+    ),
+]
+_TimeoutOption = Annotated[
+    Optional[int],
+    typer.Option("--timeout", help="Boot wait timeout in seconds (Kaggle only, default: 300)"),
+]
+
+
+def _spawn_box(
+    provider: str,
+    name: Optional[str],
+    gpu: Optional[str],
+    tpu: Optional[str],
+    high_mem: bool,
+    transport: Optional[str],
+    no_rex: bool,
+    open_rex: bool,
+    hours: Optional[float],
+    idle_mins: Optional[int],
+    timeout: Optional[int],
 ) -> None:
-    """Spawn a new Colab or Kaggle box, configure SSH, and register it in Rex."""
     prov = provider.strip().lower()
     if prov not in {"colab", "kaggle"}:
         err_console.print(
@@ -395,6 +407,11 @@ def up(
 
     acq: _AcquisitionLog | None = None
     try:
+        if prov == "colab" and (hours is not None or idle_mins is not None or timeout is not None):
+            err_console.print("[yellow]Note: --hours, --idle-mins, and --timeout apply to Kaggle only.[/yellow]")
+        if prov == "kaggle" and high_mem:
+            err_console.print("[yellow]Note: --high-mem applies to Colab only.[/yellow]")
+
         eff_transport = ((cfg.default_transport or "auto") if transport is None else transport).strip().lower()
         transports = VALID_TRANSPORTS - {"colab"} if prov == "kaggle" else VALID_TRANSPORTS
         if eff_transport not in transports:
@@ -418,8 +435,6 @@ def up(
         acc_for_name = tpu or gpu or "cpu"
         box_name = validate_box_name(name) if name is not None else generate_box_name(prov, acc_for_name)
 
-        if prov == "colab" and (hours is not None or idle_mins is not None or timeout is not None):
-            err_console.print("[yellow]Note: --hours, --idle-mins, and --timeout apply to Kaggle only.[/yellow]")
         if prov == "kaggle" and eff_transport == "tailscale":
             err_console.print(
                 "[yellow]Warning: Kaggle stores private kernel source on Kaggle's servers. "
@@ -430,7 +445,7 @@ def up(
         if box_name in existing:
             err_console.print(
                 f"[red]Box '{box_name}' already exists in gbox state. "
-                f"Stop it first with `gbox stop {box_name}` or pick another name.[/red]"
+                f"Remove it first with `gbox box rm {box_name}` or pick another name.[/red]"
             )
             raise typer.Exit(1)
 
@@ -505,7 +520,7 @@ def up(
         f"[bold green]Box ready:[/bold green] [bold]{record.name}[/bold] ({record.provider} · {record.accelerator} · {record.transport})",
         "",
         f"  [cyan]SSH:[/cyan]        ssh {record.ssh_host}",
-        f"  [cyan]gbox SSH:[/cyan]   gbox ssh {record.name}",
+        f"  [cyan]gbox SSH:[/cyan]   gbox box ssh {record.name}",
     ]
     if record.rex_enabled:
         endpoints_str = (
@@ -514,7 +529,7 @@ def up(
             else f"ssh://{record.ssh_host}"
         )
         lines.append(
-            f"  [cyan]Rex CLI:[/cyan]    rex -S {record.name} ls   (or `gbox rex {record.name} ls`)"
+            f"  [cyan]Rex CLI:[/cyan]    rex -S {record.name} ls   (or `gbox box rex {record.name} ls`)"
         )
         lines.append(
             f"  [cyan]Rex App:[/cyan]    Registered host [bold]{record.name}[/bold] → {endpoints_str}"
@@ -523,13 +538,55 @@ def up(
         lines.append(
             f"  [cyan]Auto-idle:[/cyan]  Shuts down after {record.idle_mins}m with no SSH/Rex/GPU activity"
         )
-    lines.append(f"  [cyan]Teardown:[/cyan]   gbox stop {record.name}")
+    lines.append(f"  [cyan]Teardown:[/cyan]   gbox box rm {record.name}")
 
-    console.print(Panel("\n".join(lines), title="gbox up", border_style="green"))
+    console.print(Panel("\n".join(lines), title=f"gbox {prov} spawn", border_style="green"))
     _maybe_autoupdate()
 
 
-@app.command("ls")
+@app.command("up", hidden=True)
+def _legacy_up(
+    provider: Annotated[str, typer.Argument(help="Provider: 'colab' or 'kaggle'")],
+    name: _BoxNameArgument = None,
+    gpu: _GpuOption = None,
+    tpu: _TpuOption = None,
+    high_mem: _HighMemOption = False,
+    transport: _TransportOption = None,
+    no_rex: _NoRexOption = False,
+    open_rex: _OpenRexOption = False,
+    hours: _HoursOption = None,
+    idle_mins: _IdleMinsOption = None,
+    timeout: _TimeoutOption = None,
+) -> None:
+    """Spawn a new Colab or Kaggle box, configure SSH, and register it in Rex."""
+    _spawn_box(provider, name, gpu, tpu, high_mem, transport, no_rex, open_rex, hours, idle_mins, timeout)
+
+
+def _make_spawn_command(prov: str):
+    def _spawn_cmd(
+        name: _BoxNameArgument = None,
+        gpu: _GpuOption = None,
+        tpu: _TpuOption = None,
+        high_mem: _HighMemOption = False,
+        transport: _TransportOption = None,
+        no_rex: _NoRexOption = False,
+        open_rex: _OpenRexOption = False,
+        hours: _HoursOption = None,
+        idle_mins: _IdleMinsOption = None,
+        timeout: _TimeoutOption = None,
+    ) -> None:
+        _spawn_box(prov, name, gpu, tpu, high_mem, transport, no_rex, open_rex, hours, idle_mins, timeout)
+
+    _spawn_cmd.__doc__ = f"Spawn a new {prov} box, configure SSH, and register it in Rex."
+    return _spawn_cmd
+
+
+kaggle_app.command("spawn")(_make_spawn_command("kaggle"))
+colab_app.command("spawn")(_make_spawn_command("colab"))
+
+
+@app.command("ls", hidden=True)
+@box_app.command("ls")
 def list_boxes(
     check: Annotated[
         bool, typer.Option("--check", "-c", help="Check live Rex host reachability")
@@ -545,7 +602,7 @@ def list_boxes(
         return
 
     if not boxes:
-        console.print("[dim]No managed boxes. Spawn one with `gbox up colab` or `gbox up kaggle`.[/dim]")
+        console.print("[dim]No managed boxes. Spawn one with `gbox colab spawn` or `gbox kaggle spawn`.[/dim]")
         return
 
     health: dict[str, str] = {}
@@ -611,7 +668,7 @@ def _gpu_rows(cfg: GboxConfig, prov: str | None) -> list[dict[str, object]]:
                     "flag": "--gpu",
                     "accelerator": gpu,
                     "is_default": colab_default == gpu,
-                    "example": f"gbox up colab --gpu {gpu}",
+                    "example": f"gbox colab spawn --gpu {gpu}",
                     "note": "",
                 }
             )
@@ -623,7 +680,7 @@ def _gpu_rows(cfg: GboxConfig, prov: str | None) -> list[dict[str, object]]:
                 "flag": "--gpu",
                 "accelerator": "CPU",
                 "is_default": colab_default == "CPU",
-                "example": "gbox up colab --gpu CPU",
+                "example": "gbox colab spawn --gpu CPU",
                 "note": "",
             }
         )
@@ -636,7 +693,7 @@ def _gpu_rows(cfg: GboxConfig, prov: str | None) -> list[dict[str, object]]:
                     "flag": "--tpu",
                     "accelerator": f"TPU-{tpu}",
                     "is_default": False,
-                    "example": f"gbox up colab --tpu {tpu}",
+                    "example": f"gbox colab spawn --tpu {tpu}",
                     "note": "",
                 }
             )
@@ -651,7 +708,7 @@ def _gpu_rows(cfg: GboxConfig, prov: str | None) -> list[dict[str, object]]:
                     "flag": "--gpu",
                     "accelerator": KAGGLE_ACCELERATORS.get(gpu, gpu),
                     "is_default": kaggle_default == gpu,
-                    "example": f"gbox up kaggle --gpu {gpu}",
+                    "example": f"gbox kaggle spawn --gpu {gpu}",
                     "note": "Retired upstream; sessions run on a replacement GPU" if gpu == "P100" else "",
                 }
             )
@@ -664,34 +721,14 @@ def _gpu_rows(cfg: GboxConfig, prov: str | None) -> list[dict[str, object]]:
                     "flag": "--tpu",
                     "accelerator": KAGGLE_ACCELERATORS.get(tpu, tpu),
                     "is_default": False,
-                    "example": f"gbox up kaggle --tpu {tpu}",
+                    "example": f"gbox kaggle spawn --tpu {tpu}",
                     "note": "",
                 }
             )
     return rows
 
 
-@app.command()
-def gpus(
-    provider: Annotated[
-        Optional[str],
-        typer.Argument(help="Optional provider: 'colab' or 'kaggle' (both if omitted)"),
-    ] = None,
-    json_out: Annotated[
-        bool, typer.Option("--json", help="Output available GPU types as JSON")
-    ] = False,
-) -> None:
-    """List canonical GPU, TPU, and CPU types accepted by `gbox up` for Colab and Kaggle."""
-    if provider is None:
-        prov = None
-    else:
-        prov = provider.strip().lower()
-        if prov not in {"colab", "kaggle"}:
-            err_console.print(
-                f"[red]Unknown provider '{_safe_cell(short_name(redact_secrets(provider)))}'. Use 'colab' or 'kaggle'.[/red]"
-            )
-            raise typer.Exit(1)
-
+def _render_gpus(prov: str | None, json_out: bool) -> None:
     cfg = load_config()
     rows = _gpu_rows(cfg, prov)
     if prov in {None, "colab"} and not any(
@@ -699,14 +736,14 @@ def gpus(
     ):
         err_console.print(
             f"[yellow]Warning:[/yellow] default_colab_gpu '{_safe_cell(short_name(redact_secrets(cfg.default_colab_gpu)))}' "
-            "is not a supported type; run 'gbox config set default_colab_gpu <type>' or see 'gbox gpus colab'."
+            "is not a supported type; run 'gbox config set default_colab_gpu <type>' or see 'gbox colab gpus'."
         )
     if prov in {None, "kaggle"} and not any(
         row["provider"] == "kaggle" and row["is_default"] for row in rows
     ):
         err_console.print(
             f"[yellow]Warning:[/yellow] default_kaggle_gpu '{_safe_cell(short_name(redact_secrets(cfg.default_kaggle_gpu)))}' "
-            "is not a supported type; run 'gbox config set default_kaggle_gpu <type>' or see 'gbox gpus kaggle'."
+            "is not a supported type; run 'gbox config set default_kaggle_gpu <type>' or see 'gbox kaggle gpus'."
         )
     if json_out:
         typer.echo(json.dumps(rows, indent=2, allow_nan=False))
@@ -731,8 +768,9 @@ def gpus(
             _safe_cell(row["note"]) if row["note"] else "[dim]-[/dim]",
         )
     console.print(table)
+    spawn_ref = f"`gbox {prov} spawn`" if prov else "`gbox kaggle spawn` / `gbox colab spawn`"
     console.print(
-        "[dim]Canonical types accepted by `gbox up`. Live capacity varies by provider and account; "
+        f"[dim]Canonical types accepted by {spawn_ref}. Live capacity varies by provider and account; "
         "run `gbox usage` for current quota.[/dim]"
     )
     examples: list[str] = []
@@ -741,19 +779,59 @@ def gpus(
             (row for row in rows if row["provider"] == "colab" and row["is_default"]), None
         )
         examples.append(
-            str(colab_default_row["example"]) if colab_default_row else "gbox up colab --gpu T4"
+            str(colab_default_row["example"]) if colab_default_row else "gbox colab spawn --gpu T4"
         )
     if prov in {None, "kaggle"}:
         kaggle_default_row = next(
             (row for row in rows if row["provider"] == "kaggle" and row["is_default"]), None
         )
         examples.append(
-            str(kaggle_default_row["example"]) if kaggle_default_row else "gbox up kaggle --gpu T4"
+            str(kaggle_default_row["example"]) if kaggle_default_row else "gbox kaggle spawn --gpu T4"
         )
     console.print("Examples: " + " · ".join(examples))
 
 
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command("gpus", hidden=True)
+def _legacy_gpus(
+    provider: Annotated[
+        Optional[str],
+        typer.Argument(help="Optional provider: 'colab' or 'kaggle' (both if omitted)"),
+    ] = None,
+    json_out: Annotated[
+        bool, typer.Option("--json", help="Output available GPU types as JSON")
+    ] = False,
+) -> None:
+    """List canonical GPU, TPU, and CPU types accepted by `gbox kaggle spawn` / `gbox colab spawn`."""
+    if provider is None:
+        prov = None
+    else:
+        prov = provider.strip().lower()
+        if prov not in {"colab", "kaggle"}:
+            err_console.print(
+                f"[red]Unknown provider '{_safe_cell(short_name(redact_secrets(provider)))}'. Use 'colab' or 'kaggle'.[/red]"
+            )
+            raise typer.Exit(1)
+    _render_gpus(prov, json_out)
+
+
+def _make_gpus_command(prov: str):
+    def _gpus_cmd(
+        json_out: Annotated[
+            bool, typer.Option("--json", help="Output available GPU types as JSON")
+        ] = False,
+    ) -> None:
+        _render_gpus(prov, json_out)
+
+    _gpus_cmd.__doc__ = f"List canonical GPU, TPU, and CPU types accepted by `gbox {prov} spawn`."
+    return _gpus_cmd
+
+
+kaggle_app.command("gpus")(_make_gpus_command("kaggle"))
+colab_app.command("gpus")(_make_gpus_command("colab"))
+
+
+@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True}, hidden=True)
+@box_app.command("ssh", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def ssh(
     ctx: typer.Context,
     name: Annotated[str, typer.Argument(help="Box name")],
@@ -764,7 +842,7 @@ def ssh(
     rec = boxes.get(name)
     if not rec:
         err_console.print(
-            f"[yellow]Note: {escape(repr(short_name(name)))} is not in gbox state. Connecting via ssh directly.[/yellow]"
+            f"[yellow]Note: {escape(repr(short_name(redact_secrets(name))))} is not in gbox state. Connecting via ssh directly.[/yellow]"
         )
     host = rec.ssh_host if rec else name
     cmd = ["ssh", "--", host, *ctx.args]
@@ -775,7 +853,8 @@ def ssh(
         raise typer.Exit(1)
 
 
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True}, hidden=True)
+@box_app.command("rex", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def rex(
     ctx: typer.Context,
     name: Annotated[str, typer.Argument(help="Box name (Rex host label)")],
@@ -815,16 +894,20 @@ def _require_lookup_name(name: str) -> None:
         raise typer.Exit(1)
 
 
-@app.command()
+@app.command("stop", hidden=True)
+@box_app.command("rm")
 def stop(
-    name: Annotated[Optional[str], typer.Argument(help="Box name to stop")] = None,
+    name: Annotated[Optional[str], typer.Argument(help="Box name to remove")] = None,
     all_boxes: Annotated[bool, typer.Option("--all", "-a", help="Stop all managed boxes")] = False,
     force: Annotated[
         bool,
         typer.Option("--force", "-f", help="Remove local state even if remote stop reports an error"),
     ] = False,
 ) -> None:
-    """Stop a box and clean up its SSH config and Rex host registration."""
+    """Stop and remove a box; clean up its SSH config and Rex host registration."""
+    if all_boxes and name is not None:
+        err_console.print("[red]Provide a box name or --all, not both.[/red]")
+        raise typer.Exit(1)
     boxes = load_boxes()
     if all_boxes:
         targets = list(boxes.values())
@@ -833,7 +916,7 @@ def stop(
         rec = boxes.get(name)
         if not rec:
             err_console.print(
-                f"[red]No managed box named {escape(repr(short_name(name)))}. Run `gbox ls` to see active boxes.[/red]"
+                f"[red]No managed box named {escape(repr(short_name(redact_secrets(name))))}. Run `gbox box ls` to see active boxes.[/red]"
             )
             raise typer.Exit(1)
         targets = [rec]
@@ -864,7 +947,7 @@ def stop(
             had_error = True
             err_console.print(
                 f"[red]Remote stop failed for '{name_display}': {detail}[/red]\n"
-                f"  Kept local record. Retry with `gbox stop {name_display}` or `gbox stop --force {name_display}`."
+                f"  Kept local record. Retry with `gbox box rm {name_display}` or `gbox box rm --force {name_display}`."
             )
 
     if had_error:
@@ -872,7 +955,8 @@ def stop(
     _maybe_autoupdate()
 
 
-@app.command()
+@app.command("prune", hidden=True)
+@box_app.command("prune")
 def prune(
     yes: Annotated[
         bool,
@@ -910,7 +994,7 @@ def prune(
     if not yes:
         console.print(
             f"\n[dim]Dry run: {len(stale)} unreachable box(es) found. "
-            "Re-run with `gbox prune --yes` to clean them up.[/dim]"
+            "Re-run with `gbox box prune --yes` to clean them up.[/dim]"
         )
         return
 
@@ -927,7 +1011,8 @@ def prune(
         _maybe_autoupdate()
 
 
-@app.command()
+@app.command("logs", hidden=True)
+@box_app.command("log")
 def logs(
     name: Annotated[str, typer.Argument(help="Box name")],
 ) -> None:
@@ -1113,24 +1198,7 @@ def _query_kaggle_quota() -> tuple[list[dict[str, str]], str | None]:
     return rows, None
 
 
-@app.command()
-def usage(
-    provider: Annotated[
-        Optional[str],
-        typer.Argument(help="Optional provider: 'colab' or 'kaggle' (both if omitted)"),
-    ] = None,
-) -> None:
-    """Show current compute quota and usage for Google Colab and Kaggle."""
-    if provider is None:
-        prov = None
-    else:
-        prov = provider.strip().lower()
-        if prov not in {"colab", "kaggle"}:
-            err_console.print(
-                f"[red]Unknown provider '{_safe_cell(short_name(redact_secrets(provider)))}'. Use 'colab' or 'kaggle'.[/red]"
-            )
-            raise typer.Exit(1)
-
+def _render_usage(prov: str | None) -> None:
     want_colab = prov in {None, "colab"}
     want_kaggle = prov in {None, "kaggle"}
 
@@ -1182,6 +1250,38 @@ def usage(
         else:
             ktable.add_row("-", "-", "-", "-", "[dim]No quota data returned[/dim]")
         console.print(ktable)
+
+
+@app.command()
+def usage(
+    provider: Annotated[
+        Optional[str],
+        typer.Argument(help="Optional provider: 'colab' or 'kaggle' (both if omitted)"),
+    ] = None,
+) -> None:
+    """Show current compute quota and usage for Google Colab and Kaggle."""
+    if provider is None:
+        prov = None
+    else:
+        prov = provider.strip().lower()
+        if prov not in {"colab", "kaggle"}:
+            err_console.print(
+                f"[red]Unknown provider '{_safe_cell(short_name(redact_secrets(provider)))}'. Use 'colab' or 'kaggle'.[/red]"
+            )
+            raise typer.Exit(1)
+    _render_usage(prov)
+
+
+def _make_usage_command(prov: str):
+    def _usage_cmd() -> None:
+        _render_usage(prov)
+
+    _usage_cmd.__doc__ = f"Show current compute usage for {prov.capitalize()}."
+    return _usage_cmd
+
+
+kaggle_app.command("usage")(_make_usage_command("kaggle"))
+colab_app.command("usage")(_make_usage_command("colab"))
 
 
 @app.command()
