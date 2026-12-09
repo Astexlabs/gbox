@@ -273,6 +273,58 @@ def version() -> None:
 
 
 @app.command()
+def update(
+    check_only: Annotated[
+        bool,
+        typer.Option("--check", help="Only check for a newer version; do not install"),
+    ] = False,
+) -> None:
+    """Check for a newer gbox version and update in place (via uv)."""
+    try:
+        with console.status("[cyan]Checking for updates…[/cyan]"):
+            latest = updater.fetch_latest_version()
+    except Exception:
+        latest = None
+    if latest is None:
+        _print_error(
+            f"Could not check for updates. Check your network, or update manually with: uv tool install --force {updater.UPDATE_REPO_URL}"
+        )
+        raise typer.Exit(1)
+    updater.write_state(time.time(), latest)
+    if not updater.is_newer(latest, __version__):
+        console.print(f"[green]✓[/green] gbox is up to date ({__version__}).")
+        return
+    if check_only:
+        console.print(
+            f"Update available: gbox {__version__} → {escape(latest)}. Run `gbox update` to install."
+        )
+        return
+    install_exc: Exception | None = None
+    result = None
+    with console.status(f"[cyan]Updating gbox to {escape(latest)}…[/cyan]"):
+        try:
+            result = updater.default_install()
+        except (OSError, subprocess.SubprocessError) as exc:
+            install_exc = exc
+    if install_exc is not None:
+        detail = _ANSI_CTRL_RE.sub("", redact_secrets(str(install_exc)))
+        _print_error(
+            f"Update failed: {detail}. Update manually with: uv tool install --force {updater.UPDATE_REPO_URL}"
+        )
+        raise typer.Exit(1)
+    assert result is not None
+    if result.returncode != 0:
+        tail = (result.stderr or result.stdout or "").strip().splitlines()
+        detail = tail[-1] if tail else f"exit {result.returncode}"
+        detail = _ANSI_CTRL_RE.sub("", redact_secrets(detail))
+        _print_error(
+            f"Update failed: {detail}. Update manually with: uv tool install --force {updater.UPDATE_REPO_URL}"
+        )
+        raise typer.Exit(1)
+    console.print(f"[green]✓[/green] Updated gbox to {escape(latest)} — takes effect on next run.")
+
+
+@app.command()
 def up(
     provider: Annotated[str, typer.Argument(help="Provider: 'colab' or 'kaggle'")],
     name: Annotated[
