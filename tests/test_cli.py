@@ -816,3 +816,91 @@ def test_autoupdate_worker_is_hidden_and_delegates(monkeypatch: pytest.MonkeyPat
     assert result.exit_code == 0, result.output
     assert seen["current_version"] == cli.__version__
     assert loader_started == ["9.9.9"]
+
+
+def _stub_update(monkeypatch: pytest.MonkeyPatch, latest: str | None, install=None) -> Mock:
+    monkeypatch.setattr(cli.updater, "fetch_latest_version", lambda: latest)
+    monkeypatch.setattr(cli.updater, "write_state", lambda *_args: None)
+    mock_install = install if install is not None else Mock(
+        return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+    )
+    monkeypatch.setattr(cli.updater, "default_install", mock_install)
+    return mock_install
+
+
+def test_update_already_current(monkeypatch: pytest.MonkeyPatch) -> None:
+    install = _stub_update(monkeypatch, cli.__version__)
+    result = runner.invoke(cli.app, ["update"])
+    assert result.exit_code == 0, result.output
+    assert "up to date" in result.stdout
+    assert cli.__version__ in result.stdout
+    install.assert_not_called()
+
+
+def test_update_check_only_reports_available(monkeypatch: pytest.MonkeyPatch) -> None:
+    install = _stub_update(monkeypatch, "9.9.9")
+    result = runner.invoke(cli.app, ["update", "--check"])
+    assert result.exit_code == 0, result.output
+    assert "Update available" in result.stdout
+    assert "9.9.9" in result.stdout
+    install.assert_not_called()
+
+
+def test_update_installs_newer_version(monkeypatch: pytest.MonkeyPatch) -> None:
+    install = _stub_update(monkeypatch, "9.9.9")
+    result = runner.invoke(cli.app, ["update"])
+    assert result.exit_code == 0, result.output
+    assert "Updated gbox to 9.9.9" in result.stdout
+    install.assert_called_once_with()
+
+
+def test_update_check_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    install = _stub_update(monkeypatch, None)
+    result = runner.invoke(cli.app, ["update"])
+    assert result.exit_code == 1, result.output
+    assert "Could not check for updates" in result.stderr
+    assert "uv tool install --force" in result.stderr
+    install.assert_not_called()
+
+
+def test_update_install_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    failed = Mock(
+        return_value=subprocess.CompletedProcess(
+            args=[], returncode=1, stdout="", stderr="error: network unreachable"
+        )
+    )
+    _stub_update(monkeypatch, "9.9.9", install=failed)
+    result = runner.invoke(cli.app, ["update"])
+    assert result.exit_code == 1, result.output
+    assert "Update failed" in result.stderr
+    assert "network unreachable" in result.stderr
+    assert "uv tool install --force" in " ".join(result.stderr.split())
+
+
+def test_update_install_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    missing = Mock(side_effect=OSError("uv not found"))
+    _stub_update(monkeypatch, "9.9.9", install=missing)
+    result = runner.invoke(cli.app, ["update"])
+    assert result.exit_code == 1, result.output
+    assert "Update failed" in result.stderr
+    assert "uv not found" in result.stderr
+
+
+def test_update_install_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    slow = Mock(side_effect=subprocess.TimeoutExpired("uv", 300))
+    _stub_update(monkeypatch, "9.9.9", install=slow)
+    result = runner.invoke(cli.app, ["update"])
+    assert result.exit_code == 1, result.output
+    assert "Update failed" in result.stderr
+    assert "uv tool install --force" in result.stderr
+
+
+def test_update_install_failure_without_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    silent = Mock(
+        return_value=subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="")
+    )
+    _stub_update(monkeypatch, "9.9.9", install=silent)
+    result = runner.invoke(cli.app, ["update"])
+    assert result.exit_code == 1, result.output
+    assert "Update failed" in result.stderr
+    assert "exit 1" in result.stderr
