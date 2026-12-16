@@ -37,7 +37,9 @@ from gbox.config import (
     short_name,
     upsert_box,
     validate_box_name,
+    validate_lightning_teamspace,
     validate_rex_channel,
+    validate_ssh_key_setting,
 )
 from gbox.net import probe_ssh
 from gbox.providers.colab import (
@@ -62,6 +64,23 @@ from gbox.providers.kaggle import (
     spawn_kaggle,
     stop_kaggle,
 )
+from gbox.providers.lightning import (
+    LIGHTNING_GPU_MACHINES,
+    LIGHTNING_VCPU_ALIAS_MACHINES,
+    LIGHTNING_VCPU_COUNTS,
+    LIGHTNING_VCPU_OPTIONS,
+    cleanup_lightning_local,
+    effective_lightning_teamspace,
+    LightningError,
+    fetch_lightning_logs,
+    lightning_auth_status,
+    lightning_ssh_key_ready,
+    lightning_version,
+    query_lightning_usage,
+    resolve_lightning_machine,
+    spawn_lightning,
+    stop_lightning,
+)
 from gbox.rex_client import (
     RexError,
     check_hosts,
@@ -77,7 +96,7 @@ MAX_IDLE_MINS = 1440
 
 app = typer.Typer(
     name="gbox",
-    help="Spawn and connect to Google Colab & Kaggle GPU/TPU boxes via SSH and Superlogical Rex.",
+    help="Spawn and connect to Google Colab, Kaggle, and Lightning AI boxes via SSH and Superlogical Rex.",
     no_args_is_help=True,
     context_settings={"help_option_names": ["-h", "--help"]},
     rich_markup_mode="rich",
@@ -90,6 +109,8 @@ kaggle_app = typer.Typer(help="Kaggle provider commands.", no_args_is_help=True)
 app.add_typer(kaggle_app, name="kaggle")
 colab_app = typer.Typer(help="Colab provider commands.", no_args_is_help=True)
 app.add_typer(colab_app, name="colab")
+lightning_app = typer.Typer(help="Lightning AI provider commands.", no_args_is_help=True)
+app.add_typer(lightning_app, name="lightning")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -339,8 +360,16 @@ _GpuOption = Annotated[
     typer.Option(
         "--gpu",
         "-g",
-        help="GPU type (Colab: T4/L4/G4/A100/H100; Kaggle: T4/T4X2/P100 (retired upstream, substituted); or CPU)",
+        help="GPU type (Colab: T4/L4/G4/A100/H100; Kaggle: T4/T4X2/P100 (retired upstream, substituted); Lightning: CPU or T4/L4/L40S/RTXP_6000/A100/H100/H200/B200 with :N or _X_N)",
     ),
+]
+_VcpuOption = Annotated[
+    Optional[str],
+    typer.Option("--vcpu", help="Lightning vCPU count: 2/4/8/16/32/64/96"),
+]
+_InterruptibleOption = Annotated[
+    bool,
+    typer.Option("--interruptible", help="Use an interruptible (spot) instance (Lightning only)"),
 ]
 _TpuOption = Annotated[
     Optional[str],
@@ -351,7 +380,7 @@ _HighMemOption = Annotated[
 ]
 _TransportOption = Annotated[
     Optional[str],
-    typer.Option("--transport", "-t", help="Transport: auto, tailscale, cloudflared, colab"),
+    typer.Option("--transport", "-t", help="Transport: auto, tailscale, cloudflared, colab, lightning"),
 ]
 _NoRexOption = Annotated[
     bool,
@@ -366,18 +395,24 @@ _OpenRexOption = Annotated[
 ]
 _HoursOption = Annotated[
     Optional[float],
-    typer.Option("--hours", help="Max keepalive duration in hours (Kaggle only, default: 8.0)"),
+    typer.Option(
+        "--hours",
+        help="Max runtime in hours (Kaggle keepalive default: 8.0; Lightning optional max-runtime)",
+    ),
 ]
 _IdleMinsOption = Annotated[
     Optional[int],
     typer.Option(
         "--idle-mins",
-        help="Auto-shutdown Kaggle box after N idle minutes (0 to disable, default: 30)",
+        help="Auto-shutdown after N idle minutes (Kaggle default: 30; Lightning optional, 0 disables)",
     ),
 ]
 _TimeoutOption = Annotated[
     Optional[int],
-    typer.Option("--timeout", help="Boot wait timeout in seconds (Kaggle only, default: 300)"),
+    typer.Option(
+        "--timeout",
+        help="Boot wait timeout in seconds (Kaggle default: 300; Lightning default: 600)",
+    ),
 ]
 
 
@@ -393,46 +428,83 @@ def _spawn_box(
     hours: Optional[float],
     idle_mins: Optional[int],
     timeout: Optional[int],
+    vcpu: Optional[str] = None,
+    interruptible: bool = False,
 ) -> None:
     prov = provider.strip().lower()
-    if prov not in {"colab", "kaggle"}:
+    if prov not in {"colab", "kaggle", "lightning"}:
         err_console.print(
-            f"[red]Unknown provider '{_safe_cell(short_name(redact_secrets(provider)))}'. Use 'colab' or 'kaggle'.[/red]"
+            f"[red]Unknown provider '{_safe_cell(short_name(redact_secrets(provider)))}'. Use 'colab', 'kaggle', or 'lightning'.[/red]"
         )
         raise typer.Exit(1)
 
     cfg = load_config()
-    if gpu is None and tpu is None:
-        gpu = cfg.default_colab_gpu if prov == "colab" else cfg.default_kaggle_gpu
+    if prov == "colab":
+        if gpu is None and tpu is None:
+            gpu = cfg.default_colab_gpu
+    elif prov == "kaggle":
+        if gpu is None and tpu is None:
+            gpu = cfg.default_kaggle_gpu
+    elif gpu is None and vcpu is None:
+        gpu = cfg.default_lightning_machine
 
     acq: _AcquisitionLog | None = None
     try:
         if prov == "colab" and (hours is not None or idle_mins is not None or timeout is not None):
-            err_console.print("[yellow]Note: --hours, --idle-mins, and --timeout apply to Kaggle only.[/yellow]")
-        if prov == "kaggle" and high_mem:
+            err_console.print(
+                "[yellow]Note: --hours, --idle-mins, and --timeout apply to Kaggle and Lightning only.[/yellow]"
+            )
+        if prov in {"kaggle", "lightning"} and high_mem:
             err_console.print("[yellow]Note: --high-mem applies to Colab only.[/yellow]")
+        if prov != "lightning" and (vcpu is not None or interruptible):
+            err_console.print("[yellow]Note: --vcpu and --interruptible apply to Lightning only.[/yellow]")
 
-        eff_transport = ((cfg.default_transport or "auto") if transport is None else transport).strip().lower()
-        transports = VALID_TRANSPORTS - {"colab"} if prov == "kaggle" else VALID_TRANSPORTS
+        if prov == "colab":
+            transports = VALID_TRANSPORTS - {"lightning"}
+        elif prov == "kaggle":
+            transports = VALID_TRANSPORTS - {"colab", "lightning"}
+        else:
+            transports = {"auto", "lightning"}
+        if transport is None:
+            configured_transport = (cfg.default_transport or "auto").strip().lower()
+            eff_transport = configured_transport if configured_transport in transports else "auto"
+        else:
+            eff_transport = transport.strip().lower()
         if eff_transport not in transports:
             raise ValueError(f"Invalid --transport for {prov}. Choose from: {', '.join(sorted(transports))}.")
 
-        eff_idle = cfg.default_kaggle_idle_mins if idle_mins is None else idle_mins
-        eff_hours = 8.0 if hours is None else hours
-        eff_timeout = 300 if timeout is None else timeout
-        if not math.isfinite(eff_hours * 3600) or eff_hours <= 0:
+        if prov == "kaggle":
+            eff_idle: int | None = cfg.default_kaggle_idle_mins if idle_mins is None else idle_mins
+            eff_hours: float | None = 8.0 if hours is None else hours
+            eff_timeout = 300 if timeout is None else timeout
+        elif prov == "lightning":
+            eff_idle = idle_mins
+            eff_hours = hours
+            eff_timeout = 600 if timeout is None else timeout
+        else:
+            eff_idle = cfg.default_kaggle_idle_mins if idle_mins is None else idle_mins
+            eff_hours = 8.0 if hours is None else hours
+            eff_timeout = 300 if timeout is None else timeout
+        if eff_hours is not None and (not math.isfinite(eff_hours * 3600) or eff_hours <= 0):
             raise ValueError("--hours must be > 0 and representable in seconds.")
+        if prov == "lightning" and eff_hours is not None and eff_hours * 3600 < 1:
+            raise ValueError("--hours must be at least 1 second (>= 0.00028 hours).")
         if (idle_mins is not None or prov == "kaggle") and not 0 <= eff_idle <= MAX_IDLE_MINS:
             raise ValueError(f"--idle-mins must be between 0 and {MAX_IDLE_MINS}.")
         if not 0 < eff_timeout <= float_info.max:
             raise ValueError("--timeout must be > 0 and representable in seconds.")
 
+        machine = ""
         if prov == "colab":
             resolve_colab_accelerator(gpu, tpu)
-        else:
+        elif prov == "kaggle":
             resolve_kaggle_accelerator(gpu, tpu)
+        else:
+            if tpu is not None:
+                raise ValueError("--tpu is not supported for Lightning. Use --vcpu or --gpu.")
+            machine = resolve_lightning_machine(gpu, vcpu)
 
-        acc_for_name = tpu or gpu or "cpu"
+        acc_for_name = machine if prov == "lightning" else (tpu or gpu or "cpu")
         box_name = validate_box_name(name) if name is not None else generate_box_name(prov, acc_for_name)
 
         if prov == "kaggle" and eff_transport == "tailscale":
@@ -461,7 +533,7 @@ def _spawn_box(
                 install_rex=not no_rex,
                 on_status=acq.update,
             )
-        else:
+        elif prov == "kaggle":
             record = spawn_kaggle(
                 name=box_name,
                 cfg=cfg,
@@ -474,9 +546,24 @@ def _spawn_box(
                 boot_timeout=eff_timeout,
                 on_status=acq.update,
             )
+        else:
+            record = spawn_lightning(
+                name=box_name,
+                cfg=cfg,
+                gpu=gpu,
+                vcpu=vcpu,
+                interruptible=interruptible,
+                transport=eff_transport,
+                install_rex=not no_rex,
+                idle_mins=eff_idle,
+                max_hours=eff_hours,
+                boot_timeout=eff_timeout,
+                on_status=acq.update,
+            )
     except (
         ColabError,
         KaggleError,
+        LightningError,
         RexError,
         ValueError,
         subprocess.SubprocessError,
@@ -501,7 +588,14 @@ def _spawn_box(
         _print_error(f"Could not save box state: {exc}")
         try:
             _, stopped, detail = _stop_one(record)
-        except (ColabError, KaggleError, RexError, OSError, subprocess.SubprocessError) as cleanup_exc:
+        except (
+            ColabError,
+            KaggleError,
+            LightningError,
+            RexError,
+            OSError,
+            subprocess.SubprocessError,
+        ) as cleanup_exc:
             stopped, detail = False, str(cleanup_exc)
         if not stopped:
             _print_error(f"Could not roll back box {short_name(record.name)!r}: {detail}")
@@ -538,6 +632,10 @@ def _spawn_box(
         lines.append(
             f"  [cyan]Auto-idle:[/cyan]  Shuts down after {record.idle_mins}m with no SSH/Rex/GPU activity"
         )
+    elif record.provider == "lightning" and record.idle_mins > 0:
+        lines.append(
+            f"  [cyan]Auto-sleep:[/cyan] Stops after {record.idle_mins}m idle via Lightning auto-sleep"
+        )
     lines.append(f"  [cyan]Teardown:[/cyan]   gbox box rm {record.name}")
 
     console.print(Panel("\n".join(lines), title=f"gbox {prov} spawn", border_style="green"))
@@ -546,9 +644,11 @@ def _spawn_box(
 
 @app.command("up", hidden=True)
 def _legacy_up(
-    provider: Annotated[str, typer.Argument(help="Provider: 'colab' or 'kaggle'")],
+    provider: Annotated[str, typer.Argument(help="Provider: 'colab', 'kaggle', or 'lightning'")],
     name: _BoxNameArgument = None,
     gpu: _GpuOption = None,
+    vcpu: _VcpuOption = None,
+    interruptible: _InterruptibleOption = False,
     tpu: _TpuOption = None,
     high_mem: _HighMemOption = False,
     transport: _TransportOption = None,
@@ -558,14 +658,19 @@ def _legacy_up(
     idle_mins: _IdleMinsOption = None,
     timeout: _TimeoutOption = None,
 ) -> None:
-    """Spawn a new Colab or Kaggle box, configure SSH, and register it in Rex."""
-    _spawn_box(provider, name, gpu, tpu, high_mem, transport, no_rex, open_rex, hours, idle_mins, timeout)
+    """Spawn a new Colab, Kaggle, or Lightning box, configure SSH, and register it in Rex."""
+    _spawn_box(
+        provider, name, gpu, tpu, high_mem, transport, no_rex, open_rex,
+        hours, idle_mins, timeout, vcpu, interruptible,
+    )
 
 
 def _make_spawn_command(prov: str):
     def _spawn_cmd(
         name: _BoxNameArgument = None,
         gpu: _GpuOption = None,
+        vcpu: _VcpuOption = None,
+        interruptible: _InterruptibleOption = False,
         tpu: _TpuOption = None,
         high_mem: _HighMemOption = False,
         transport: _TransportOption = None,
@@ -575,7 +680,10 @@ def _make_spawn_command(prov: str):
         idle_mins: _IdleMinsOption = None,
         timeout: _TimeoutOption = None,
     ) -> None:
-        _spawn_box(prov, name, gpu, tpu, high_mem, transport, no_rex, open_rex, hours, idle_mins, timeout)
+        _spawn_box(
+            prov, name, gpu, tpu, high_mem, transport, no_rex, open_rex,
+            hours, idle_mins, timeout, vcpu, interruptible,
+        )
 
     _spawn_cmd.__doc__ = f"Spawn a new {prov} box, configure SSH, and register it in Rex."
     return _spawn_cmd
@@ -583,6 +691,7 @@ def _make_spawn_command(prov: str):
 
 kaggle_app.command("spawn")(_make_spawn_command("kaggle"))
 colab_app.command("spawn")(_make_spawn_command("colab"))
+lightning_app.command("spawn")(_make_spawn_command("lightning"))
 
 
 @app.command("ls", hidden=True)
@@ -595,14 +704,14 @@ def list_boxes(
         bool, typer.Option("--json", help="Output managed boxes as JSON")
     ] = False,
 ) -> None:
-    """List all gbox-managed Colab and Kaggle boxes."""
+    """List all gbox-managed Colab, Kaggle, and Lightning boxes."""
     boxes = load_boxes()
     if json_out:
         typer.echo(json.dumps([rec.to_dict() for rec in boxes.values()], indent=2, allow_nan=False))
         return
 
     if not boxes:
-        console.print("[dim]No managed boxes. Spawn one with `gbox colab spawn` or `gbox kaggle spawn`.[/dim]")
+        console.print("[dim]No managed boxes. Spawn one with `gbox colab spawn`, `gbox kaggle spawn`, or `gbox lightning spawn`.[/dim]")
         return
 
     health: dict[str, str] = {}
@@ -658,6 +767,52 @@ def _gpu_rows(cfg: GboxConfig, prov: str | None) -> list[dict[str, object]]:
     kaggle_default = {"NVIDIATESLAT4": "T4", "NVIDIATESLAP100": "P100"}.get(
         cfg.default_kaggle_gpu.upper(), cfg.default_kaggle_gpu.upper()
     )
+    try:
+        lightning_default: str | None = resolve_lightning_machine(
+            cfg.default_lightning_machine, None
+        )
+    except LightningError:
+        lightning_default = None
+    if prov in {None, "lightning"}:
+        for vcpus, machine in LIGHTNING_VCPU_OPTIONS:
+            rows.append(
+                {
+                    "provider": "lightning",
+                    "type": machine,
+                    "kind": "vcpu",
+                    "flag": "--vcpu",
+                    "accelerator": machine,
+                    "is_default": lightning_default == machine,
+                    "example": f"gbox lightning spawn --vcpu {vcpus}",
+                    "note": f"{vcpus} vCPU",
+                }
+            )
+        for alias, canonical in LIGHTNING_VCPU_ALIAS_MACHINES:
+            rows.append(
+                {
+                    "provider": "lightning",
+                    "type": alias,
+                    "kind": "vcpu",
+                    "flag": "--gpu",
+                    "accelerator": canonical,
+                    "is_default": False,
+                    "example": f"gbox lightning spawn --gpu {alias}",
+                    "note": f"alias of {canonical}",
+                }
+            )
+        for gpu in LIGHTNING_GPU_MACHINES:
+            rows.append(
+                {
+                    "provider": "lightning",
+                    "type": gpu,
+                    "kind": "gpu",
+                    "flag": "--gpu",
+                    "accelerator": gpu,
+                    "is_default": lightning_default == gpu,
+                    "example": f"gbox lightning spawn --gpu {gpu}",
+                    "note": "",
+                }
+            )
     if prov in {None, "colab"}:
         for gpu in COLAB_GPUS:
             rows.append(
@@ -731,6 +886,13 @@ def _gpu_rows(cfg: GboxConfig, prov: str | None) -> list[dict[str, object]]:
 def _render_gpus(prov: str | None, json_out: bool) -> None:
     cfg = load_config()
     rows = _gpu_rows(cfg, prov)
+    if prov in {None, "lightning"} and not any(
+        row["provider"] == "lightning" and row["is_default"] for row in rows
+    ):
+        err_console.print(
+            f"[yellow]Warning:[/yellow] default_lightning_machine '{_safe_cell(short_name(redact_secrets(cfg.default_lightning_machine)))}' "
+            "is not a supported type; run 'gbox config set default_lightning_machine <type>' or see 'gbox lightning gpus'."
+        )
     if prov in {None, "colab"} and not any(
         row["provider"] == "colab" and row["is_default"] for row in rows
     ):
@@ -749,7 +911,7 @@ def _render_gpus(prov: str | None, json_out: bool) -> None:
         typer.echo(json.dumps(rows, indent=2, allow_nan=False))
         return
 
-    table = Table(title="Available GPU & TPU Types")
+    table = Table(title="Available GPU, TPU & vCPU Types")
     table.add_column("Provider", style="bold cyan", no_wrap=True)
     table.add_column("Type", style="magenta", no_wrap=True)
     table.add_column("Kind", no_wrap=True)
@@ -768,12 +930,24 @@ def _render_gpus(prov: str | None, json_out: bool) -> None:
             _safe_cell(row["note"]) if row["note"] else "[dim]-[/dim]",
         )
     console.print(table)
-    spawn_ref = f"`gbox {prov} spawn`" if prov else "`gbox kaggle spawn` / `gbox colab spawn`"
+    spawn_ref = (
+        f"`gbox {prov} spawn`"
+        if prov
+        else "`gbox lightning spawn` / `gbox colab spawn` / `gbox kaggle spawn`"
+    )
+    console.print("[dim]Canonical types accepted by:[/dim]")
+    console.print(spawn_ref)
     console.print(
-        f"[dim]Canonical types accepted by {spawn_ref}. Live capacity varies by provider and account; "
-        "run `gbox usage` for current quota.[/dim]"
+        "[dim]Live capacity varies by provider and account; run `gbox usage` for current quota.[/dim]"
     )
     examples: list[str] = []
+    if prov in {None, "lightning"}:
+        lightning_default_row = next(
+            (row for row in rows if row["provider"] == "lightning" and row["is_default"]), None
+        )
+        examples.append(
+            str(lightning_default_row["example"]) if lightning_default_row else "gbox lightning spawn --vcpu 4"
+        )
     if prov in {None, "colab"}:
         colab_default_row = next(
             (row for row in rows if row["provider"] == "colab" and row["is_default"]), None
@@ -795,20 +969,20 @@ def _render_gpus(prov: str | None, json_out: bool) -> None:
 def _legacy_gpus(
     provider: Annotated[
         Optional[str],
-        typer.Argument(help="Optional provider: 'colab' or 'kaggle' (both if omitted)"),
+        typer.Argument(help="Optional provider: 'colab', 'kaggle', or 'lightning' (all if omitted)"),
     ] = None,
     json_out: Annotated[
         bool, typer.Option("--json", help="Output available GPU types as JSON")
     ] = False,
 ) -> None:
-    """List canonical GPU, TPU, and CPU types accepted by `gbox kaggle spawn` / `gbox colab spawn`."""
+    """List canonical GPU, TPU, and CPU/vCPU types accepted by provider spawn commands."""
     if provider is None:
         prov = None
     else:
         prov = provider.strip().lower()
-        if prov not in {"colab", "kaggle"}:
+        if prov not in {"colab", "kaggle", "lightning"}:
             err_console.print(
-                f"[red]Unknown provider '{_safe_cell(short_name(redact_secrets(provider)))}'. Use 'colab' or 'kaggle'.[/red]"
+                f"[red]Unknown provider '{_safe_cell(short_name(redact_secrets(provider)))}'. Use 'colab', 'kaggle', or 'lightning'.[/red]"
             )
             raise typer.Exit(1)
     _render_gpus(prov, json_out)
@@ -822,12 +996,13 @@ def _make_gpus_command(prov: str):
     ) -> None:
         _render_gpus(prov, json_out)
 
-    _gpus_cmd.__doc__ = f"List canonical GPU, TPU, and CPU types accepted by `gbox {prov} spawn`."
+    _gpus_cmd.__doc__ = f"List canonical GPU, TPU, and CPU/vCPU types accepted by `gbox {prov} spawn`."
     return _gpus_cmd
 
 
 kaggle_app.command("gpus")(_make_gpus_command("kaggle"))
 colab_app.command("gpus")(_make_gpus_command("colab"))
+lightning_app.command("gpus")(_make_gpus_command("lightning"))
 
 
 @app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True}, hidden=True)
@@ -876,13 +1051,16 @@ def _stop_one(rec: BoxRecord) -> tuple[BoxRecord, bool, str]:
         ok, detail = stop_colab(rec)
     elif rec.provider == "kaggle":
         ok, detail = stop_kaggle(rec)
+    elif rec.provider == "lightning":
+        ok, detail = stop_lightning(rec)
     else:
         ok, detail = True, ""
     return rec, ok, detail
 
 
 def _print_error(message: object) -> None:
-    err_console.print(f"[bold red]Error:[/bold red] {escape(redact_secrets(str(message)))}")
+    cleaned = _ANSI_CTRL_RE.sub("", redact_secrets(str(message)))
+    err_console.print(f"[bold red]Error:[/bold red] {escape(cleaned)}")
 
 
 def _require_lookup_name(name: str) -> None:
@@ -937,6 +1115,8 @@ def stop(
         name_display = escape(short_name(rec.name))
         if remote_ok or force:
             remove_box(rec.name)
+            if not remote_ok and rec.provider == "lightning":
+                cleanup_lightning_local(rec)
             if remote_ok:
                 console.print(f"[green]Stopped and cleaned up '{name_display}'.[/green]")
             else:
@@ -1003,12 +1183,23 @@ def prune(
             results = list(pool.map(_stop_one, stale))
 
     pruned = 0
-    for rec, _ok, _detail in results:
-        remove_box(rec.name)
-        pruned += 1
-        console.print(f"[yellow]Pruned '{escape(short_name(rec.name))}'.[/yellow]")
+    had_error = False
+    for rec, remote_ok, detail in results:
+        name_display = escape(short_name(rec.name))
+        if remote_ok:
+            remove_box(rec.name)
+            pruned += 1
+            console.print(f"[yellow]Pruned '{name_display}'.[/yellow]")
+        else:
+            had_error = True
+            err_console.print(
+                f"[red]Remote stop failed for '{name_display}': {escape(redact_secrets(detail))}[/red]\n"
+                f"  Kept local record. Retry with `gbox box rm {name_display}` or `gbox box rm --force {name_display}`."
+            )
     if pruned:
         _maybe_autoupdate()
+    if had_error:
+        raise typer.Exit(1)
 
 
 @app.command("logs", hidden=True)
@@ -1016,7 +1207,7 @@ def prune(
 def logs(
     name: Annotated[str, typer.Argument(help="Box name")],
 ) -> None:
-    """Print execution logs for a Kaggle box (or session info for Colab)."""
+    """Print execution logs for a Kaggle box, or status info for Colab and Lightning boxes."""
     _require_lookup_name(name)
     boxes = load_boxes()
     rec = boxes.get(name)
@@ -1030,6 +1221,13 @@ def logs(
             console.print(output or "[dim](no logs yet)[/dim]")
         except (KaggleError, subprocess.SubprocessError, OSError) as exc:
             err_console.print(f"[red]{redact_secrets(str(exc))}[/red]")
+            raise typer.Exit(1)
+    elif rec.provider == "lightning":
+        try:
+            output = fetch_lightning_logs(rec)
+            console.print(escape(redact_secrets(output)) if output else "[dim](no status data)[/dim]")
+        except (LightningError, subprocess.SubprocessError, OSError) as exc:
+            err_console.print(f"[red]{escape(redact_secrets(str(exc)))}[/red]")
             raise typer.Exit(1)
     else:
         try:
@@ -1095,6 +1293,15 @@ def config_set(
                 raise ValueError(f"Invalid {key}. Choose from: CPU, {', '.join(sorted(VALID_COLAB_GPUS))}.")
             if key == "default_kaggle_gpu" and typed_val.upper() not in VALID_KAGGLE_GPUS:
                 raise ValueError(f"Invalid {key}. Choose from: {', '.join(sorted(VALID_KAGGLE_GPUS))}.")
+            if key == "default_lightning_machine":
+                try:
+                    resolve_lightning_machine(typed_val, None)
+                except LightningError as exc:
+                    raise ValueError(f"Invalid {key}: {exc}") from None
+            if key == "lightning_teamspace":
+                typed_val = validate_lightning_teamspace(value)
+            if key == "ssh_key" and typed_val != "":
+                typed_val = validate_ssh_key_setting(typed_val)
             if key == "tailscale_auth_key" and not re.fullmatch(r"tskey-[A-Za-z0-9_-]+", value):
                 raise ValueError("tailscale_auth_key must start with tskey- and contain no whitespace or control characters.")
             if key == "tailnet_domain":
@@ -1198,21 +1405,31 @@ def _query_kaggle_quota() -> tuple[list[dict[str, str]], str | None]:
     return rows, None
 
 
+def _query_lightning_usage() -> dict[str, object]:
+    cfg = load_config()
+    return query_lightning_usage(effective_lightning_teamspace(cfg))
+
+
 def _render_usage(prov: str | None) -> None:
     want_colab = prov in {None, "colab"}
     want_kaggle = prov in {None, "kaggle"}
+    want_lightning = prov in {None, "lightning"}
 
     colab_res: tuple[list[tuple[str, str]], str | None] = ([], None)
     kaggle_res: tuple[list[dict[str, str]], str | None] = ([], None)
+    lightning_res: dict[str, object] = {}
 
     with console.status("[cyan]Querying usage & quotas...[/cyan]"):
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=3) as pool:
             f_colab = pool.submit(_query_colab_usage) if want_colab else None
             f_kaggle = pool.submit(_query_kaggle_quota) if want_kaggle else None
+            f_lightning = pool.submit(_query_lightning_usage) if want_lightning else None
             if f_colab:
                 colab_res = f_colab.result()
             if f_kaggle:
                 kaggle_res = f_kaggle.result()
+            if f_lightning:
+                lightning_res = f_lightning.result()
 
     if want_colab:
         rows, err = colab_res
@@ -1251,22 +1468,78 @@ def _render_usage(prov: str | None) -> None:
             ktable.add_row("-", "-", "-", "-", "[dim]No quota data returned[/dim]")
         console.print(ktable)
 
+    if want_lightning:
+        studios = lightning_res.get("studios", [])
+        studios_error = lightning_res.get("studios_error")
+        stable = Table(title="Lightning AI Studios")
+        stable.add_column("Studio", style="bold cyan")
+        stable.add_column("Status")
+        stable.add_column("Machine", style="magenta")
+        stable.add_column("Auto Sleep")
+        if studios_error:
+            stable.add_row("Error", "-", "-", f"[red]{_safe_cell(studios_error)}[/red]")
+        elif isinstance(studios, list) and studios:
+            for row in studios:
+                if not isinstance(row, dict):
+                    continue
+                auto_sleep = row.get("auto_sleep")
+                auto_time = row.get("auto_sleep_time")
+                if auto_sleep is False:
+                    sleep_label = "off"
+                elif isinstance(auto_time, (int, float)) and auto_time > 0:
+                    sleep_label = f"{int(auto_time) // 60}m"
+                else:
+                    sleep_label = "on" if auto_sleep else "-"
+                stable.add_row(
+                    _safe_cell(row.get("name") or "-"),
+                    _safe_cell(row.get("status") or "-"),
+                    _safe_cell(row.get("machine") or "-"),
+                    _safe_cell(sleep_label),
+                )
+        else:
+            stable.add_row("-", "-", "-", "[dim]No studios returned[/dim]")
+        console.print(stable)
+
+        credits = lightning_res.get("credits", [])
+        credits_error = lightning_res.get("credits_error")
+        lctable = Table(title="Lightning AI Monthly Credits")
+        lctable.add_column("Period", style="bold cyan")
+        lctable.add_column("Purchased", justify="right")
+        lctable.add_column("Remaining", justify="right", style="green")
+        if credits_error:
+            lctable.add_row("Error", "-", f"[red]{_safe_cell(credits_error)}[/red]")
+        elif isinstance(credits, list) and credits:
+            for row in credits:
+                if not isinstance(row, dict):
+                    continue
+                period = str(row.get("period_start") or "")[:10] or "-"
+                purchased = row.get("total_credits_purchased")
+                remaining = row.get("total_credits_remaining")
+                lctable.add_row(
+                    _safe_cell(period),
+                    "-" if purchased is None else _safe_cell(purchased),
+                    "-" if remaining is None else _safe_cell(remaining),
+                )
+        else:
+            lctable.add_row("-", "-", "[dim]No credit data returned[/dim]")
+        console.print(lctable)
+
 
 @app.command()
 def usage(
     provider: Annotated[
         Optional[str],
-        typer.Argument(help="Optional provider: 'colab' or 'kaggle' (both if omitted)"),
+        typer.Argument(help="Optional provider: 'colab', 'kaggle', or 'lightning' (all if omitted)"),
     ] = None,
 ) -> None:
-    """Show current compute quota and usage for Google Colab and Kaggle."""
+    """Show current compute quota and usage for Google Colab, Kaggle, and Lightning AI."""
     if provider is None:
         prov = None
     else:
         prov = provider.strip().lower()
-        if prov not in {"colab", "kaggle"}:
+        if prov not in {"colab", "kaggle", "lightning"}:
             err_console.print(
-                f"[red]Unknown provider '{_safe_cell(short_name(redact_secrets(provider)))}'. Use 'colab' or 'kaggle'.[/red]"
+                f"[red]Unknown provider '{_safe_cell(short_name(redact_secrets(provider)))}'. Use 'colab', 'kaggle', or 'lightning'.[/red]"
             )
             raise typer.Exit(1)
     _render_usage(prov)
@@ -1282,11 +1555,12 @@ def _make_usage_command(prov: str):
 
 kaggle_app.command("usage")(_make_usage_command("kaggle"))
 colab_app.command("usage")(_make_usage_command("colab"))
+lightning_app.command("usage")(_make_usage_command("lightning"))
 
 
 @app.command()
 def doctor() -> None:
-    """Check local prerequisites (rex, colab, kaggle, cloudflared, SSH keys, Tailscale)."""
+    """Check local prerequisites (rex, colab, kaggle, lightning, cloudflared, SSH keys, Tailscale)."""
     cfg = load_config()
     table = Table(title="gbox doctor")
     table.add_column("Component", style="bold")
@@ -1321,6 +1595,25 @@ def doctor() -> None:
             table.add_row("Kaggle CLI", "[yellow]WARN[/yellow]", str(exc))
     else:
         table.add_row("Kaggle CLI", "[red]MISSING[/red]", "uv tool install kaggle")
+
+    lightning_bin = shutil.which("lightning")
+    if lightning_bin:
+        l_ver = lightning_version() or "installed"
+        l_auth_ok, l_auth_detail = lightning_auth_status()
+        l_teamspace = effective_lightning_teamspace(cfg)
+        l_key = "ssh key ready" if lightning_ssh_key_ready() else "ssh key missing"
+        l_extra = f"teamspace: {l_teamspace}" if l_teamspace else "teamspace: unset"
+        table.add_row(
+            "Lightning CLI",
+            "[green]OK[/green]" if l_auth_ok else "[yellow]WARN[/yellow]",
+            _safe_cell(f"{l_ver} ({lightning_bin}) · {l_auth_detail} · {l_key} · {l_extra}"),
+        )
+    else:
+        table.add_row(
+            "Lightning CLI",
+            "[red]MISSING[/red]",
+            "brew install lightning-ai/tap/lightning (or lightning.ai/cli/install.sh)",
+        )
 
     cf_bin = shutil.which("cloudflared")
     table.add_row(

@@ -86,6 +86,10 @@ def spawn_colab(
 ) -> BoxRecord:
     """Spawn a Colab runtime, configure working SSH (auto-falling back if 403), and bootstrap Rex."""
     status = on_status or (lambda _msg: None)
+    if transport not in {"auto", "tailscale", "cloudflared", "colab"}:
+        raise ColabError(
+            f"Unsupported Colab transport '{transport}'. Use: auto, tailscale, cloudflared, colab."
+        )
     accelerator_args, accelerator = resolve_colab_accelerator(gpu, tpu)
     colab_bin = require_colab_binary()
     identity_file = cfg.resolved_ssh_key()
