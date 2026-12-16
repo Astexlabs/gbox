@@ -102,3 +102,31 @@ def test_upsert_preserves_ssh_config_symlink(tmp_path: Path) -> None:
 
     assert link_cfg.is_symlink()
     assert "abc-123.trycloudflare.com" in real_cfg.read_text(encoding="utf-8")
+
+
+def test_redact_secrets_strips_lightning_env_tokens(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LIGHTNING_API_KEY", "lightning-secret-key-123456")
+    monkeypatch.setenv("LIGHTNING_AUTH_TOKEN", "lightning-auth-token-123456")
+    text = redact_secrets(
+        "key=lightning-secret-key-123456 token=lightning-auth-token-123456"
+    )
+    assert "lightning-secret-key-123456" not in text
+    assert "lightning-auth-token-123456" not in text
+    assert text.count("[REDACTED]") == 2
+
+
+def test_lightning_ssh_block_rejects_bad_paths_and_names() -> None:
+    from gbox.ssh_config import format_lightning_ssh_block
+
+    with pytest.raises(ValueError):
+        format_lightning_ssh_block(
+            name="box",
+            studio_id="abc123",
+            identity_file=Path('/tmp/key"\n  ProxyCommand id'),
+        )
+    with pytest.raises(ValueError):
+        format_lightning_ssh_block(
+            name="box\nHost evil",
+            studio_id="abc123",
+            identity_file=Path("/tmp/key"),
+        )

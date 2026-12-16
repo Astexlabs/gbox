@@ -437,13 +437,14 @@ def test_gpus_warns_on_invalid_stored_default(
 
 
 def test_gpus_warns_for_each_invalid_default_in_scope() -> None:
-    write_config(default_colab_gpu="BOGUS", default_kaggle_gpu="bogus")
+    write_config(default_colab_gpu="BOGUS", default_kaggle_gpu="bogus", default_lightning_machine="bogus")
     result = runner.invoke(cli.app, ["gpus", "--json"])
     assert result.exit_code == 0, result.output
     rows = json.loads(result.stdout)
     assert not any(row["is_default"] for row in rows)
     assert "default_colab_gpu 'BOGUS'" in result.stderr
     assert "default_kaggle_gpu 'bogus'" in result.stderr
+    assert "default_lightning_machine 'bogus'" in result.stderr
 
 
 def test_gpus_does_not_warn_for_out_of_scope_invalid_default() -> None:
@@ -474,6 +475,12 @@ def test_gpus_p100_note() -> None:
     assert p100["note"] == "Retired upstream; sessions run on a replacement GPU"
     assert "retired" in p100["note"].lower()
     for row in rows:
+        if row["provider"] == "lightning" and row["kind"] == "vcpu":
+            if row["flag"] == "--vcpu":
+                assert row["note"] == f"{row['example'].rsplit(' ', 1)[-1]} vCPU"
+            else:
+                assert row["note"] == f"alias of {row['accelerator']}"
+            continue
         if not (row["provider"] == "kaggle" and row["type"] == "P100"):
             assert row["note"] == ""
 
@@ -631,7 +638,12 @@ def test_gpus_catalog_matches_resolvers() -> None:
     rows = cli._gpu_rows(cli.load_config(), None)
     assert rows
     for row in rows:
-        if row["provider"] == "colab":
+        if row["provider"] == "lightning":
+            if row["kind"] == "vcpu" and row["flag"] == "--vcpu":
+                assert cli.resolve_lightning_machine(None, row["example"].rsplit(" ", 1)[-1]) == row["accelerator"]
+            else:
+                assert cli.resolve_lightning_machine(row["type"], None) == row["accelerator"]
+        elif row["provider"] == "colab":
             if row["kind"] == "tpu":
                 _, label = cli.resolve_colab_accelerator(None, row["type"])
             else:
@@ -1103,7 +1115,7 @@ def test_colab_spawn_hours_note_precedes_invalid_gpu(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(cli, "spawn_colab", spawn)
     result = runner.invoke(cli.app, ["colab", "spawn", "test-box", "--hours", "2", "--gpu", "BOGUS"])
     assert result.exit_code == 1, result.output
-    assert "apply to Kaggle only" in result.stderr
+    assert "apply to Kaggle and Lightning only" in result.stderr
     assert "Invalid --gpu" in result.stderr
     spawn.assert_not_called()
 
