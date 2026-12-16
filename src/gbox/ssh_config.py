@@ -13,10 +13,20 @@ import subprocess
 from pathlib import Path
 from typing import Iterator
 
+from gbox.config import validate_box_name
+
 SSH_CONFIG_PATH = Path.home() / ".ssh" / "config"
 GBOX_KNOWN_HOSTS = Path.home() / ".ssh" / "gbox_known_hosts"
 
 HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$")
+LIGHTNING_STUDIO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+
+
+def _identity_file_line(identity_file: Path) -> str:
+    text = str(identity_file)
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch == '"' for ch in text):
+        raise ValueError(f"Unsafe SSH identity path: {text!r}")
+    return f'  IdentityFile "{text}"'
 
 
 def validate_hostname(hostname: str, *, required_suffix: str | None = None) -> str:
@@ -114,7 +124,7 @@ def format_colab_ssh_block(
         f"Host {name}",
         f"  HostName colab-{name}",
         "  User root",
-        f'  IdentityFile "{identity_file}"',
+        _identity_file_line(identity_file),
         "  IdentitiesOnly yes",
         f"  ProxyCommand {proxy_cmd}",
         "  StrictHostKeyChecking accept-new",
@@ -144,7 +154,7 @@ def format_cloudflared_ssh_block(
         f"Host {name}",
         f"  HostName {safe_host}",
         "  User root",
-        f'  IdentityFile "{identity_file}"',
+        _identity_file_line(identity_file),
         "  IdentitiesOnly yes",
         f"  ProxyCommand {proxy_cmd}",
         "  StrictHostKeyChecking accept-new",
@@ -175,7 +185,7 @@ def format_tailscale_ssh_block(
     if identity_file is not None:
         lines.extend(
             [
-                f'  IdentityFile "{identity_file}"',
+                _identity_file_line(identity_file),
                 "  IdentitiesOnly yes",
             ]
         )
@@ -190,6 +200,35 @@ def format_tailscale_ssh_block(
             _end_marker(name),
         ]
     )
+    return "\n".join(lines) + "\n"
+
+
+def format_lightning_ssh_block(
+    name: str,
+    studio_id: str,
+    identity_file: Path | None = None,
+    known_hosts: Path = GBOX_KNOWN_HOSTS,
+) -> str:
+    """Build an ~/.ssh/config block for a Lightning AI Studio via ssh.lightning.ai."""
+    validate_box_name(name)
+    if not isinstance(studio_id, str) or not LIGHTNING_STUDIO_ID_RE.fullmatch(studio_id):
+        raise ValueError(f"Invalid Lightning Studio ID: {studio_id!r}")
+    key = identity_file or (Path.home() / ".ssh" / "lightning_ed25519")
+    lines = [
+        _begin_marker(name),
+        f"Host {name}",
+        "  HostName ssh.lightning.ai",
+        f"  User s_{studio_id}",
+        _identity_file_line(key),
+        "  IdentitiesOnly yes",
+        "  StrictHostKeyChecking accept-new",
+        f'  UserKnownHostsFile "{known_hosts}"',
+        "  LogLevel ERROR",
+        "  ServerAliveInterval 30",
+        "  ServerAliveCountMax 6",
+        "  Compression yes",
+        _end_marker(name),
+    ]
     return "\n".join(lines) + "\n"
 
 

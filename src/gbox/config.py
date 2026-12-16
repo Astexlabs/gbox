@@ -21,15 +21,22 @@ CONFIG_DIR = Path.home() / ".config" / "gbox"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 BOXES_FILE = CONFIG_DIR / "boxes.json"
 
-VALID_TRANSPORTS = {"auto", "tailscale", "cloudflared", "colab"}
+VALID_TRANSPORTS = {"auto", "tailscale", "cloudflared", "colab", "lightning"}
 REX_CHANNEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+TEAMSPACE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,127})?$")
 TSKEY_RE = re.compile(r"tskey-(?!auth-\.\.\.)[A-Za-z0-9_-]{8,}")
 BOX_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", re.IGNORECASE | re.ASCII)
+LIGHTNING_STUDIO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 
 def redact_secrets(text: str) -> str:
-    """Redact Tailscale auth keys from logs and error messages."""
-    return TSKEY_RE.sub("tskey-[REDACTED]", text)
+    """Redact provider credentials from logs and error messages."""
+    redacted = TSKEY_RE.sub("tskey-[REDACTED]", text)
+    for env_name in ("LIGHTNING_API_KEY", "LIGHTNING_AUTH_TOKEN"):
+        secret = os.environ.get(env_name, "").strip()
+        if len(secret) >= 8 and secret in redacted:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted
 
 
 def validate_rex_channel(channel: str) -> str:
@@ -39,6 +46,26 @@ def validate_rex_channel(channel: str) -> str:
     if not REX_CHANNEL_RE.match(cleaned):
         raise ValueError(
             f"Invalid rex_channel '{channel}': use lowercase letters, digits, '.', '_', or '-'."
+        )
+    return cleaned
+
+
+def validate_ssh_key_setting(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("ssh_key must be a string.")
+    cleaned = value.strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch == '"' for ch in cleaned):
+        raise ValueError("ssh_key must be a path without control characters or double quotes.")
+    return cleaned
+
+
+def validate_lightning_teamspace(teamspace: str) -> str:
+    if not isinstance(teamspace, str):
+        raise ValueError("lightning_teamspace must be a string.")
+    cleaned = teamspace.strip()
+    if not TEAMSPACE_RE.fullmatch(cleaned):
+        raise ValueError(
+            "Invalid lightning_teamspace: use a teamspace name or owner/teamspace without whitespace."
         )
     return cleaned
 
@@ -68,7 +95,9 @@ class GboxConfig:
     default_colab_gpu: str = "T4"
     default_kaggle_gpu: str = "T4"
     default_kaggle_idle_mins: int = 30
-    default_transport: str = "auto"  # auto | tailscale | cloudflared | colab
+    default_lightning_machine: str = "CPU"
+    lightning_teamspace: str = ""
+    default_transport: str = "auto"  # auto | tailscale | cloudflared | colab | lightning
 
     def resolved_ssh_key(self) -> Path:
         """Return the SSH private key path to use."""
@@ -99,12 +128,12 @@ class GboxConfig:
 
 @dataclass
 class BoxRecord:
-    """State record for a spawned Colab or Kaggle box."""
+    """State record for a spawned Colab, Kaggle, or Lightning box."""
 
     name: str
-    provider: str  # "colab" | "kaggle"
+    provider: str  # "colab" | "kaggle" | "lightning"
     accelerator: str
-    transport: str  # "colab" | "cloudflared" | "tailscale"
+    transport: str  # "colab" | "cloudflared" | "tailscale" | "lightning"
     ssh_host: str
     rex_enabled: bool = True
     rex_endpoints: list[str] = field(default_factory=list)
@@ -114,6 +143,8 @@ class BoxRecord:
     tunnel_hostname: str = ""
     tailscale_hostname: str = ""
     rex_tailscale_url: str = ""
+    lightning_studio_id: str = ""
+    lightning_teamspace: str = ""
     idle_mins: int = 0
     max_hours: float = 0.0
 
@@ -132,14 +163,17 @@ class BoxRecord:
         for field_name in (
             "name", "provider", "accelerator", "transport", "ssh_host", "created_at",
             "colab_session", "kaggle_kernel_ref", "tunnel_hostname", "tailscale_hostname",
-            "rex_tailscale_url",
+            "rex_tailscale_url", "lightning_studio_id", "lightning_teamspace",
         ):
             value = getattr(rec, field_name)
             if not isinstance(value, str) or "\x00" in value:
                 raise ValueError(f"{field_name} must be a string without NUL characters")
         if not rec.name.strip() or not rec.ssh_host.strip():
             raise ValueError("name and ssh_host must be nonempty")
-        for field_name in ("name", "ssh_host", "colab_session", "kaggle_kernel_ref"):
+        for field_name in (
+            "name", "ssh_host", "colab_session", "kaggle_kernel_ref",
+            "lightning_studio_id", "lightning_teamspace",
+        ):
             if getattr(rec, field_name).startswith("-"):
                 raise ValueError(f"unsafe leading dash in {field_name}")
         if not isinstance(rec.rex_endpoints, list) or not all(
@@ -150,6 +184,14 @@ class BoxRecord:
             raise ValueError("rex_enabled must be a boolean and idle_mins must be an integer")
         if type(rec.max_hours) not in (int, float):
             raise ValueError("max_hours must be a number")
+        if rec.idle_mins < 0:
+            raise ValueError("idle_mins must be nonnegative")
+        if rec.lightning_teamspace:
+            rec.lightning_teamspace = validate_lightning_teamspace(rec.lightning_teamspace)
+        if rec.lightning_studio_id and not LIGHTNING_STUDIO_ID_RE.fullmatch(
+            rec.lightning_studio_id
+        ):
+            raise ValueError("invalid lightning_studio_id")
         return rec
 
 
@@ -234,6 +276,18 @@ def load_config(config_file: Path = CONFIG_FILE) -> GboxConfig:
             except ValueError:
                 invalid.append(key)
                 continue
+        if key == "ssh_key" and value:
+            try:
+                value = validate_ssh_key_setting(value)
+            except ValueError:
+                invalid.append(key)
+                continue
+        if key == "lightning_teamspace" and value:
+            try:
+                value = validate_lightning_teamspace(value)
+            except ValueError:
+                invalid.append(key)
+                continue
         setattr(cfg, key, value)
     if invalid:
         _warn(config_file, f"using defaults for invalid fields: {', '.join(invalid)}.")
@@ -243,6 +297,10 @@ def load_config(config_file: Path = CONFIG_FILE) -> GboxConfig:
 
 def save_config(cfg: GboxConfig, config_file: Path = CONFIG_FILE) -> None:
     validate_rex_channel(cfg.rex_channel)
+    if cfg.lightning_teamspace:
+        validate_lightning_teamspace(cfg.lightning_teamspace)
+    if cfg.ssh_key:
+        cfg.ssh_key = validate_ssh_key_setting(cfg.ssh_key)
     with _file_lock(config_file.with_suffix(".lock")):
         _atomic_write_json(config_file, asdict(cfg), mode=0o600)
 

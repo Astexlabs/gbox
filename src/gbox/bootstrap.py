@@ -8,6 +8,83 @@ import textwrap
 from gbox.config import validate_rex_channel
 
 
+def build_lightning_bootstrap_script(
+    *,
+    box_name: str,
+    install_rex: bool = True,
+    rex_channel: str = "preview",
+) -> str:
+    """Generate a script run inside a Lightning AI Studio to install and start Rex."""
+    safe_channel = validate_rex_channel(rex_channel)
+    cfg = {
+        "box_name": box_name,
+        "install_rex": install_rex,
+        "rex_channel": safe_channel,
+    }
+    cfg_json_literal = json.dumps(json.dumps(cfg))
+    return textwrap.dedent(
+        f"""\
+        import json
+        import os
+        import re
+        import shutil
+        import subprocess
+        from pathlib import Path
+
+        CFG = json.loads({cfg_json_literal})
+        RUN_DIR = Path("/tmp/gbox")
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(RUN_DIR, 0o700)
+
+        def redact(s: str) -> str:
+            return re.sub(r"tskey-[A-Za-z0-9_-]+", "tskey-[REDACTED]", s)
+
+        def run_argv(args: list[str], check: bool = True, timeout: float = 180.0) -> subprocess.CompletedProcess:
+            res = subprocess.run(args, text=True, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+            if check and res.returncode != 0:
+                raise RuntimeError("Command failed (" + str(res.returncode) + "): " + redact(" ".join(args)) + " " + redact(res.stdout[-800:]) + " " + redact(res.stderr[-800:]))
+            return res
+
+        def install_rex_binary() -> str:
+            local_bin = Path.home() / ".local" / "bin" / "rex"
+            existing = shutil.which("rex")
+            if existing:
+                return existing
+            if local_bin.exists():
+                return str(local_bin)
+            installer = RUN_DIR / "rex-install.sh"
+            run_argv([
+                "curl", "-fsSL", "--retry", "3", "--retry-delay", "2",
+                "https://pkgs.superlogical.com/rex/install.sh",
+                "-o", str(installer),
+            ])
+            try:
+                run_argv(["sh", str(installer), "--channel", CFG["rex_channel"], "--user"], timeout=240.0)
+            finally:
+                installer.unlink(missing_ok=True)
+            if local_bin.exists():
+                return str(local_bin)
+            found = shutil.which("rex")
+            if found:
+                return found
+            raise RuntimeError("Rex binary was not installed.")
+
+        def start_rex(rex_bin: str) -> None:
+            run_argv([rex_bin, "server", "stop", "--discard"], check=False, timeout=30.0)
+            res = run_argv([rex_bin, "server", "start", "--restore=false"], timeout=60.0)
+            status = run_argv([rex_bin, "server", "status"], check=False, timeout=30.0)
+            if status.returncode != 0:
+                raise RuntimeError(redact(res.stderr or res.stdout or "rex server did not start"))
+            print("GBOX_READY_REX=ssh", flush=True)
+
+        if CFG["install_rex"]:
+            rex_bin = install_rex_binary()
+            start_rex(rex_bin)
+        print("GBOX_READY_ALL=1", flush=True)
+        """
+    )
+
+
 def build_colab_bootstrap_script(
     *,
     box_name: str,
