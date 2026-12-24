@@ -5,12 +5,27 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import shutil
 import subprocess
 import time
 import urllib.error
 import urllib.request
 from typing import Any
+
+from gbox.ssh_config import validate_hostname
+
+_NTFY_TOPIC_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_MAX_NTFY_BYTES = 2 * 1024 * 1024
+
+
+class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.URLError("Refusing redirect on rendezvous poll.")
+
+
+_NTFY_OPENER = urllib.request.build_opener(_RejectRedirects())
 
 
 def wait_for_dns(hostname: str, *, timeout: float = 30.0, extra_delay: float = 1.0) -> bool:
@@ -20,6 +35,7 @@ def wait_for_dns(hostname: str, *, timeout: float = 30.0, extra_delay: float = 1
     propagating causes mDNSResponder to negatively cache NXDOMAIN for minutes.
     Bails early if `dig @1.1.1.1` cannot reach UDP/53 (3 consecutive errors).
     """
+    safe_host = validate_hostname(hostname)
     dig = shutil.which("dig")
     deadline = time.time() + timeout
     if not dig:
@@ -30,7 +46,7 @@ def wait_for_dns(hostname: str, *, timeout: float = 30.0, extra_delay: float = 1
     while time.time() < deadline:
         try:
             proc = subprocess.run(
-                [dig, "+short", "+time=2", "+tries=1", "@1.1.1.1", hostname],
+                [dig, "+short", "+time=2", "+tries=1", "@1.1.1.1", safe_host],
                 capture_output=True,
                 text=True,
                 timeout=4.0,
@@ -62,7 +78,7 @@ def probe_ssh(
     overall_timeout: float = 45.0,
 ) -> tuple[bool, str]:
     """Verify SSH connectivity to `host` within an overall deadline. Returns (ok, last_error)."""
-    if host.startswith("-"):
+    if not host or host.startswith("-") or any(ord(ch) <= 32 or ord(ch) == 127 for ch in host):
         return False, f"Unsafe host name: {host!r}"
 
     deadline = time.time() + overall_timeout
@@ -91,11 +107,18 @@ def probe_ssh(
 
 def verify_hmac_payload(payload: dict[str, Any], secret: str) -> bool:
     """Verify the HMAC-SHA256 signature on an ntfy rendezvous payload."""
+    if not isinstance(secret, str) or not secret:
+        return False
     sig = payload.get("sig")
-    if not isinstance(sig, str) or not sig:
+    if not isinstance(sig, str) or not _HEX_SHA256_RE.fullmatch(sig):
         return False
     body = {k: v for k, v in payload.items() if k != "sig"}
-    canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    try:
+        canonical = json.dumps(
+            body, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
+        return False
     expected = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
     return hmac.compare_digest(sig, expected)
 
@@ -107,11 +130,16 @@ def poll_ntfy_rendezvous(
     timeout: float = 3.0,
 ) -> dict[str, Any] | None:
     """Poll an ephemeral ntfy.sh topic for a JSON readiness payload from a running Kaggle kernel."""
+    if not isinstance(topic, str) or not _NTFY_TOPIC_RE.fullmatch(topic):
+        raise ValueError(f"Invalid ntfy topic: {topic!r}")
     url = f"https://ntfy.sh/{topic}/json?poll=1&since=all"
     req = urllib.request.Request(url, headers={"User-Agent": "gbox/0.1"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="ignore")
+        with _NTFY_OPENER.open(req, timeout=timeout) as resp:
+            raw = resp.read(_MAX_NTFY_BYTES + 1)
+            if len(raw) > _MAX_NTFY_BYTES:
+                return None
+            body = raw.decode("utf-8", errors="ignore")
     except (urllib.error.URLError, TimeoutError, OSError):
         return None
 
@@ -122,18 +150,20 @@ def poll_ntfy_rendezvous(
             continue
         try:
             outer = json.loads(line)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):
             continue
-        if outer.get("event") != "message":
+        if not isinstance(outer, dict) or outer.get("event") != "message":
             continue
         msg = outer.get("message", "")
+        if not isinstance(msg, str):
+            continue
         try:
             payload = json.loads(msg)
             if not isinstance(payload, dict):
                 continue
-            if hmac_secret and not verify_hmac_payload(payload, hmac_secret):
+            if hmac_secret is not None and not verify_hmac_payload(payload, hmac_secret):
                 continue
             latest = payload
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):
             continue
     return latest

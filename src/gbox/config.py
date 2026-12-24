@@ -31,12 +31,12 @@ LIGHTNING_STUDIO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 def redact_secrets(text: str) -> str:
     """Redact provider credentials from logs and error messages."""
-    redacted = TSKEY_RE.sub("tskey-[REDACTED]", text)
-    for env_name in ("LIGHTNING_API_KEY", "LIGHTNING_AUTH_TOKEN"):
+    redacted = text
+    for env_name in ("GBOX_TS_AUTHKEY", "TS_AUTHKEY", "LIGHTNING_API_KEY", "LIGHTNING_AUTH_TOKEN"):
         secret = os.environ.get(env_name, "").strip()
         if len(secret) >= 8 and secret in redacted:
             redacted = redacted.replace(secret, "[REDACTED]")
-    return redacted
+    return TSKEY_RE.sub("tskey-[REDACTED]", redacted)
 
 
 def validate_rex_channel(channel: str) -> str:
@@ -54,8 +54,11 @@ def validate_ssh_key_setting(value: str) -> str:
     if not isinstance(value, str):
         raise ValueError("ssh_key must be a string.")
     cleaned = value.strip()
-    if any(ord(ch) < 32 or ord(ch) == 127 or ch == '"' for ch in cleaned):
-        raise ValueError("ssh_key must be a path without control characters or double quotes.")
+    if (
+        any(ord(ch) < 32 or 127 <= ord(ch) <= 0x9F or ch in ('"', "\\") for ch in cleaned)
+        or "${" in cleaned
+    ):
+        raise ValueError("ssh_key must be a path without control characters, quotes, backslashes, or ${}.")
     return cleaned
 
 
@@ -70,10 +73,13 @@ def validate_lightning_teamspace(teamspace: str) -> str:
     return cleaned
 
 
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
 @contextlib.contextmanager
 def _file_lock(lock_path: Path) -> Iterator[None]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -177,9 +183,16 @@ class BoxRecord:
             if getattr(rec, field_name).startswith("-"):
                 raise ValueError(f"unsafe leading dash in {field_name}")
         if not isinstance(rec.rex_endpoints, list) or not all(
-            isinstance(endpoint, str) for endpoint in rec.rex_endpoints
+            isinstance(endpoint, str)
+            and not endpoint.startswith("-")
+            and not any(ord(ch) < 32 or ord(ch) == 127 for ch in endpoint)
+            for endpoint in rec.rex_endpoints
         ):
-            raise ValueError("rex_endpoints must be a list of strings")
+            raise ValueError("rex_endpoints must be a list of safe strings")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in rec.name) or any(
+            ord(ch) < 32 or ord(ch) == 127 for ch in rec.ssh_host
+        ):
+            raise ValueError("name and ssh_host must not contain control characters")
         if type(rec.rex_enabled) is not bool or type(rec.idle_mins) is not int:
             raise ValueError("rex_enabled must be a boolean and idle_mins must be an integer")
         if type(rec.max_hours) not in (int, float):
@@ -250,10 +263,10 @@ def _read_json_object(path: Path) -> tuple[dict[str, Any], bytes] | None:
 
 
 def load_config(config_file: Path = CONFIG_FILE) -> GboxConfig:
-    # Tighten permissions if file was left world/group-readable
+    # Tighten permissions if regular file was left world/group-readable
     try:
-        st = config_file.stat()
-        if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        st = os.lstat(config_file)
+        if stat.S_ISREG(st.st_mode) and (st.st_mode & (stat.S_IRWXG | stat.S_IRWXO)):
             os.chmod(config_file, 0o600)
     except OSError:
         pass
@@ -295,13 +308,18 @@ def load_config(config_file: Path = CONFIG_FILE) -> GboxConfig:
     return cfg
 
 
+def _lock_path_for(path: Path) -> Path:
+    target = path.resolve() if path.is_symlink() else path
+    return target.with_suffix(".lock")
+
+
 def save_config(cfg: GboxConfig, config_file: Path = CONFIG_FILE) -> None:
     validate_rex_channel(cfg.rex_channel)
     if cfg.lightning_teamspace:
         validate_lightning_teamspace(cfg.lightning_teamspace)
     if cfg.ssh_key:
         cfg.ssh_key = validate_ssh_key_setting(cfg.ssh_key)
-    with _file_lock(config_file.with_suffix(".lock")):
+    with _file_lock(_lock_path_for(config_file)):
         _atomic_write_json(config_file, asdict(cfg), mode=0o600)
 
 
@@ -333,14 +351,14 @@ def save_boxes(boxes: dict[str, BoxRecord], boxes_file: Path = BOXES_FILE) -> No
 
 
 def upsert_box(record: BoxRecord, boxes_file: Path = BOXES_FILE) -> None:
-    with _file_lock(boxes_file.with_suffix(".lock")):
+    with _file_lock(_lock_path_for(boxes_file)):
         boxes = load_boxes(boxes_file)
         boxes[record.name] = record
         save_boxes(boxes, boxes_file)
 
 
 def remove_box(name: str, boxes_file: Path = BOXES_FILE) -> BoxRecord | None:
-    with _file_lock(boxes_file.with_suffix(".lock")):
+    with _file_lock(_lock_path_for(boxes_file)):
         boxes = load_boxes(boxes_file)
         removed = boxes.pop(name, None)
         if removed is not None:
