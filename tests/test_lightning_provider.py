@@ -1100,3 +1100,138 @@ def test_run_lightning_success_output_with_lockdown_phrase_does_not_raise(
     monkeypatch.setattr(lp.subprocess, "run", fake_run)
     proc = lp._run_lightning(["studio", "list"])
     assert proc.returncode == 0
+
+
+def test_spawn_lightning_does_not_create_ssh_key_when_list_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    key = tmp_path / ".ssh" / "lightning_ed25519"
+    monkeypatch.setattr(lp, "LIGHTNING_SSH_KEY", key)
+    monkeypatch.setattr(lp, "require_lightning_binary", lambda: "/bin/lightning")
+    monkeypatch.setattr(
+        lp,
+        "_run_lightning",
+        lambda args, **kwargs: (_ for _ in ()).throw(lp.LightningError("no teamspace configured")),
+    )
+    with pytest.raises(lp.LightningError, match="no teamspace configured"):
+        lp.spawn_lightning(name="litbox", cfg=_cfg(tmp_path), vcpu="2")
+    assert not key.exists()
+
+
+def test_stop_lightning_succeeds_when_stop_fails_but_delete_reports_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cleaned: dict[str, object] = {}
+    monkeypatch.setattr(lp.shutil, "which", lambda name: "/bin/lightning" if name == "lightning" else None)
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[1] == "stop":
+            return _proc(stderr="error: stop timed out", returncode=1)
+        if args[1] == "delete":
+            return _proc(stderr="error: studio litbox not found", returncode=4)
+        raise AssertionError(args)
+
+    monkeypatch.setattr(lp, "_run_lightning", fake_run)
+    monkeypatch.setattr(lp, "remove_ssh_block", lambda name: cleaned.update(ssh=name))
+    monkeypatch.setattr(lp, "unregister_host", lambda name: cleaned.update(rex=name))
+    record = BoxRecord("litbox", "lightning", "CPU", "lightning", "litbox", rex_enabled=True)
+    assert lp.stop_lightning(record) == (True, "")
+    assert cleaned == {"ssh": "litbox", "rex": "litbox"}
+
+
+def test_query_lightning_usage_falls_back_to_activity_on_403(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        if args[:2] == ["studio", "list"]:
+            return _proc("{}")
+        if args[:2] == ["organization", "list"]:
+            return _proc(json.dumps({"acme": {"name": "acme", "is_personal": True}}))
+        if args[:2] == ["organization", "get-monthly-summary"]:
+            raise lp.LightningError(
+                "lightning organization get-monthly-summary failed (exit 10): "
+                "GET /v1/billing/monthly-summary failed with status 403: Unauthorized"
+            )
+        if args[:2] == ["organization", "get-activity"]:
+            return _proc(
+                json.dumps(
+                    {
+                        "has_more": True,
+                        "total_cost": 0.0,
+                        "total_saved_cost": 0.02004,
+                        "usage": [
+                            {
+                                "resource_name": "gbox-e2e-cpu4",
+                                "resource_type": "lightning_code",
+                                "billed_time_seconds": 100,
+                                "cost": 0.0,
+                                "saved_cost": 0.0,
+                            },
+                            {
+                                "resource_name": "gbox-e2e-cpu4",
+                                "resource_type": "lightning_code",
+                                "billed_time_seconds": 164,
+                                "cost": 0.0,
+                                "saved_cost": 0.02004,
+                            },
+                        ],
+                    }
+                )
+            )
+        raise AssertionError(args)
+
+    monkeypatch.setattr(lp, "_run_lightning", fake_run)
+    result = lp.query_lightning_usage("")
+    assert result["credits"] == []
+    assert result["credits_error"] is None
+    activity = result["activity"]
+    assert activity["org"] == "acme"
+    assert activity["has_more"] is True
+    assert activity["total_cost"] == 0.0
+    assert len(activity["usage"]) == 1
+    assert activity["usage"][0]["billed_time_seconds"] == 264.0
+    assert activity["usage"][0]["saved_cost"] == pytest.approx(0.02004)
+    assert any(args[:2] == ["organization", "get-activity"] for args in calls)
+
+
+def test_query_lightning_usage_keeps_credits_error_when_activity_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["studio", "list"]:
+            return _proc("{}")
+        if args[:2] == ["organization", "list"]:
+            return _proc(json.dumps({"acme": {"name": "acme", "is_personal": True}}))
+        if args[:2] == ["organization", "get-monthly-summary"]:
+            raise lp.LightningError("status 403: Unauthorized")
+        if args[:2] == ["organization", "get-activity"]:
+            raise lp.LightningError("activity failed")
+        raise AssertionError(args)
+
+    monkeypatch.setattr(lp, "_run_lightning", fake_run)
+    result = lp.query_lightning_usage("")
+    assert result["activity"] is None
+    assert "403" in result["credits_error"]
+
+
+def test_query_lightning_usage_skips_activity_on_non_403_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        if args[:2] == ["studio", "list"]:
+            return _proc("{}")
+        if args[:2] == ["organization", "list"]:
+            return _proc(json.dumps({"acme": {"name": "acme", "is_personal": True}}))
+        if args[:2] == ["organization", "get-monthly-summary"]:
+            raise lp.LightningError("network timeout")
+        raise AssertionError(args)
+
+    monkeypatch.setattr(lp, "_run_lightning", fake_run)
+    result = lp.query_lightning_usage("")
+    assert result["activity"] is None
+    assert "network timeout" in result["credits_error"]
+    assert not any(args[:2] == ["organization", "get-activity"] for args in calls)

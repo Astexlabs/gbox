@@ -45,7 +45,8 @@ Lightning AI uses its standalone `lightning` CLI. Install it and sign in once:
 
 ```bash
 brew install lightning-ai/tap/lightning
-# or: curl -LsSf https://lightning.ai/cli/install.sh | sh
+# or on Linux/macOS (minimal Ubuntu/Debian needs xz-utils for the tarball):
+# curl -LsSf https://lightning.ai/cli/install.sh | sh
 lightning login
 # or: export LIGHTNING_API_KEY=lit_sa_...  (service-account key)
 ```

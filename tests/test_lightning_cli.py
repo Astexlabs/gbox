@@ -546,3 +546,78 @@ def test_lightning_help_mentions_hours_and_aliases() -> None:
     assert result.exit_code == 0, result.output
     assert "--hours" in result.stdout
     assert ":N" in result.stdout or "_X_N" in result.stdout
+
+
+def test_print_error_preserves_newlines(capsys: pytest.CaptureFixture[str]) -> None:
+    cli._print_error("line one\n\x1b[31mline two\x1b[0m")
+    captured = capsys.readouterr()
+    assert "line one\nline two" in captured.err
+    assert "\x1b" not in captured.err
+
+
+def test_lightning_usage_renders_activity_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        cli,
+        "_query_lightning_usage",
+        Mock(
+            return_value={
+                "studios": [],
+                "studios_error": None,
+                "credits": [],
+                "credits_error": None,
+                "activity": {
+                    "org": "astexlabs-org",
+                    "period_start": "2026-12-01T00:00:00Z",
+                    "total_cost": 0.0,
+                    "total_saved_cost": 0.02004,
+                    "has_more": True,
+                    "usage": [
+                        {
+                            "resource_name": "gbox-e2e-cpu4",
+                            "resource_type": "lightning_code",
+                            "billed_time_seconds": 264.0,
+                            "cost": 0.0,
+                            "saved_cost": 0.02004,
+                        }
+                    ],
+                },
+            }
+        ),
+    )
+    result = runner.invoke(cli.app, ["lightning", "usage"], env={"COLUMNS": "250"})
+    assert result.exit_code == 0, result.output
+    flat = " ".join(result.stdout.split())
+    assert "Lightning AI Billing Activity (astexlabs-org, since 2026-12-01)" in flat
+    assert "gbox-e2e-cpu4" in result.stdout
+    assert "4m 24s" in result.stdout
+    assert "$0.00" in result.stdout
+    assert "$0.02" in result.stdout
+    assert "Total" in result.stdout
+    assert "first page" in result.stdout
+
+
+def test_lightning_usage_renders_empty_activity_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        cli,
+        "_query_lightning_usage",
+        Mock(
+            return_value={
+                "studios": [],
+                "studios_error": None,
+                "credits": [],
+                "credits_error": None,
+                "activity": {
+                    "org": "acme",
+                    "period_start": "2026-12-01T00:00:00Z",
+                    "total_cost": 0.0,
+                    "total_saved_cost": 0.0,
+                    "has_more": False,
+                    "usage": [],
+                },
+            }
+        ),
+    )
+    result = runner.invoke(cli.app, ["lightning", "usage"], env={"COLUMNS": "250"})
+    assert result.exit_code == 0, result.output
+    assert "No activity this month" in result.stdout
+    assert "Total" in result.stdout

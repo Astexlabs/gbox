@@ -700,7 +700,6 @@ def spawn_lightning(
         raise ValueError("--timeout must be > 0 and representable in seconds.")
     require_lightning_binary()
     teamspace = resolve_lightning_teamspace(cfg)
-    key_path, pubkey = ensure_lightning_ssh_key()
 
     status(f"Checking Lightning Studio availability for '{name}'...")
     existing = list_lightning_studios(teamspace)
@@ -709,6 +708,8 @@ def spawn_lightning(
             f"Lightning Studio '{name}' already exists. "
             f"Pick another box name or delete it with `lightning studio delete {name} -y`."
         )
+
+    key_path, pubkey = ensure_lightning_ssh_key()
 
     created = False
     ssh_block_written = False
@@ -979,7 +980,7 @@ def stop_lightning(
             if delete_proc.returncode != 0 and not _is_missing_studio(delete_proc):
                 remote_ok = False
                 detail = _failure_detail(delete_proc, "lightning studio delete failed")
-            elif delete_proc.returncode == 0:
+            else:
                 remote_ok = True
                 detail = ""
         except (OSError, subprocess.SubprocessError, LightningError) as exc:
@@ -1060,7 +1061,15 @@ def _teamspace_owner_name(teamspace: str) -> str:
     return ""
 
 
-def _query_lightning_credits(teamspace: str = "") -> list[dict[str, Any]]:
+def _is_permission_denied(message: str) -> bool:
+    lower = message.lower()
+    return any(
+        marker in lower
+        for marker in ("403", "unauthorized", "permission_denied", "permission denied")
+    )
+
+
+def _select_lightning_org(teamspace: str = "") -> str:
     proc = _run_lightning(
         ["organization", "list", "-o", "json"],
         timeout=25.0,
@@ -1075,13 +1084,84 @@ def _query_lightning_credits(teamspace: str = "") -> list[dict[str, Any]]:
     org_name = (owned or personal or orgs)[0][0]
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", org_name):
         raise LightningError("Unexpected Lightning organization name.")
+    return org_name
+
+
+def _query_lightning_activity(
+    org_name: str,
+    month_start: str,
+    teamspace: str = "",
+) -> dict[str, Any]:
+    proc = _run_lightning(
+        [
+            "organization",
+            "get-activity",
+            org_name,
+            "--start",
+            month_start,
+            "-o",
+            "json",
+        ],
+        timeout=25.0,
+        teamspace=teamspace,
+    )
+    data = _parse_json_output(proc.stdout, "Lightning billing activity")
+    if not isinstance(data, dict):
+        raise LightningError("Unexpected Lightning billing activity output.")
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    raw_usage = data.get("usage")
+    if isinstance(raw_usage, list):
+        for item in raw_usage:
+            if not isinstance(item, dict):
+                continue
+            rname = str(item.get("resource_name") or item.get("resourceName") or "-")
+            rtype = str(item.get("resource_type") or item.get("resourceType") or "-")
+            key = (rname, rtype)
+            entry = grouped.setdefault(
+                key,
+                {
+                    "resource_name": rname,
+                    "resource_type": rtype,
+                    "billed_time_seconds": 0.0,
+                    "cost": 0.0,
+                    "saved_cost": 0.0,
+                },
+            )
+            for field in ("billed_time_seconds", "cost", "saved_cost"):
+                val = item.get(field)
+                if isinstance(val, (int, float)) and math.isfinite(val):
+                    entry[field] += float(val)
+    rows = sorted(
+        grouped.values(),
+        key=lambda row: (-row["cost"], -row["billed_time_seconds"], row["resource_name"]),
+    )
+    total_cost = data.get("total_cost")
+    total_saved = data.get("total_saved_cost")
+    return {
+        "org": org_name,
+        "period_start": month_start,
+        "total_cost": float(total_cost) if isinstance(total_cost, (int, float)) and math.isfinite(total_cost) else None,
+        "total_saved_cost": float(total_saved) if isinstance(total_saved, (int, float)) and math.isfinite(total_saved) else None,
+        "has_more": bool(data.get("has_more")),
+        "usage": rows,
+    }
+
+
+def _query_lightning_credits(
+    teamspace: str = "",
+    *,
+    org_name: str | None = None,
+    month_start: str | None = None,
+) -> list[dict[str, Any]]:
+    resolved_org = org_name or _select_lightning_org(teamspace)
+    start = month_start or _month_start_iso()
     summary_proc = _run_lightning(
         [
             "organization",
             "get-monthly-summary",
-            org_name,
+            resolved_org,
             "--start",
-            _month_start_iso(),
+            start,
             "-o",
             "json",
         ],
@@ -1123,6 +1203,7 @@ def query_lightning_usage(teamspace: str = "") -> dict[str, Any]:
         "studios_error": None,
         "credits": [],
         "credits_error": None,
+        "activity": None,
     }
     try:
         studios = list_lightning_studios(teamspace)
@@ -1142,8 +1223,22 @@ def query_lightning_usage(teamspace: str = "") -> dict[str, Any]:
         result["studios"] = rows
     except (LightningError, OSError, subprocess.SubprocessError) as exc:
         result["studios_error"] = redact_secrets(str(exc))
+    month_start = _month_start_iso()
+    org_name = ""
     try:
-        result["credits"] = _query_lightning_credits(teamspace)
+        org_name = _select_lightning_org(teamspace)
+        result["credits"] = _query_lightning_credits(
+            teamspace, org_name=org_name, month_start=month_start
+        )
     except (LightningError, OSError, subprocess.SubprocessError, ValueError) as exc:
-        result["credits_error"] = redact_secrets(str(exc))
+        err_text = redact_secrets(str(exc))
+        if org_name and _is_permission_denied(err_text):
+            try:
+                result["activity"] = _query_lightning_activity(
+                    org_name, month_start, teamspace
+                )
+            except (LightningError, OSError, subprocess.SubprocessError, ValueError):
+                result["credits_error"] = err_text
+        else:
+            result["credits_error"] = err_text
     return result
