@@ -3,9 +3,47 @@
 from __future__ import annotations
 
 import json
+import re
 import textwrap
 
-from gbox.config import validate_rex_channel
+from gbox.config import validate_box_name, validate_rex_channel
+from gbox.ssh_config import ALLOWED_HOST_KEY_TYPES, _BASE64_KEY_RE
+
+_NTFY_TOPIC_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_TS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _validate_ssh_pubkey(ssh_pubkey: str) -> str:
+    if not isinstance(ssh_pubkey, str):
+        raise ValueError("ssh_pubkey must be a string.")
+    cleaned = ssh_pubkey.strip()
+    if not cleaned or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("ssh_pubkey must be a non-empty single-line public key without control characters.")
+    parts = cleaned.split()
+    if len(parts) < 2:
+        raise ValueError("ssh_pubkey must contain key type and base64 key data.")
+    key_type, key_b64 = parts[0], parts[1]
+    if key_type not in ALLOWED_HOST_KEY_TYPES:
+        raise ValueError(f"ssh_pubkey must start with an allowed OpenSSH key type (got {key_type!r}).")
+    if not _BASE64_KEY_RE.fullmatch(key_b64) or len(key_b64) % 4 != 0:
+        raise ValueError("ssh_pubkey contains invalid base64 key data.")
+    return cleaned
+
+
+def _validate_ts_auth_key(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("tailscale_auth_key must be a string.")
+    cleaned = value.strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("tailscale_auth_key contains control characters.")
+    return cleaned
+
+
+def _validate_ts_label(label: str) -> str:
+    cleaned = label.strip().lower()
+    if not _TS_LABEL_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid Tailscale hostname label: {label!r}")
+    return cleaned
 
 
 def build_lightning_bootstrap_script(
@@ -15,9 +53,10 @@ def build_lightning_bootstrap_script(
     rex_channel: str = "preview",
 ) -> str:
     """Generate a script run inside a Lightning AI Studio to install and start Rex."""
+    safe_name = validate_box_name(box_name)
     safe_channel = validate_rex_channel(rex_channel)
     cfg = {
-        "box_name": box_name,
+        "box_name": safe_name,
         "install_rex": install_rex,
         "rex_channel": safe_channel,
     }
@@ -29,12 +68,11 @@ def build_lightning_bootstrap_script(
         import re
         import shutil
         import subprocess
+        import tempfile
         from pathlib import Path
 
         CFG = json.loads({cfg_json_literal})
-        RUN_DIR = Path("/tmp/gbox")
-        RUN_DIR.mkdir(parents=True, exist_ok=True)
-        os.chmod(RUN_DIR, 0o700)
+        RUN_DIR = Path(tempfile.mkdtemp(prefix="gbox-"))
 
         def redact(s: str) -> str:
             return re.sub(r"tskey-[A-Za-z0-9_-]+", "tskey-[REDACTED]", s)
@@ -53,12 +91,13 @@ def build_lightning_bootstrap_script(
             if local_bin.exists():
                 return str(local_bin)
             installer = RUN_DIR / "rex-install.sh"
-            run_argv([
-                "curl", "-fsSL", "--retry", "3", "--retry-delay", "2",
-                "https://pkgs.superlogical.com/rex/install.sh",
-                "-o", str(installer),
-            ])
             try:
+                run_argv([
+                    "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+                    "--retry", "3", "--retry-delay", "2",
+                    "https://pkgs.superlogical.com/rex/install.sh",
+                    "-o", str(installer),
+                ])
                 run_argv(["sh", str(installer), "--channel", CFG["rex_channel"], "--user"], timeout=240.0)
             finally:
                 installer.unlink(missing_ok=True)
@@ -77,10 +116,13 @@ def build_lightning_bootstrap_script(
                 raise RuntimeError(redact(res.stderr or res.stdout or "rex server did not start"))
             print("GBOX_READY_REX=ssh", flush=True)
 
-        if CFG["install_rex"]:
-            rex_bin = install_rex_binary()
-            start_rex(rex_bin)
-        print("GBOX_READY_ALL=1", flush=True)
+        try:
+            if CFG["install_rex"]:
+                rex_bin = install_rex_binary()
+                start_rex(rex_bin)
+            print("GBOX_READY_ALL=1", flush=True)
+        finally:
+            shutil.rmtree(RUN_DIR, ignore_errors=True)
         """
     )
 
@@ -93,16 +135,22 @@ def build_colab_bootstrap_script(
     install_rex: bool = True,
     rex_channel: str = "preview",
     tailscale_hostname: str | None = None,
+    tailscale_auth_key: str = "",
 ) -> str:
     """Generate a Python script run via `colab exec` to bootstrap Rex and (optionally) sshd + tunnel."""
+    safe_name = validate_box_name(box_name)
     safe_channel = validate_rex_channel(rex_channel)
+    safe_pubkey = _validate_ssh_pubkey(ssh_pubkey)
+    safe_ts_host = _validate_ts_label(tailscale_hostname) if tailscale_hostname else ""
+    safe_ts_key = _validate_ts_auth_key(tailscale_auth_key)
     cfg = {
-        "box_name": box_name,
-        "ssh_pubkey": ssh_pubkey.strip(),
+        "box_name": safe_name,
+        "ssh_pubkey": safe_pubkey,
         "setup_sshd_tunnel": setup_sshd_tunnel or "",
         "install_rex": install_rex,
         "rex_channel": safe_channel,
-        "tailscale_hostname": tailscale_hostname or "",
+        "tailscale_hostname": safe_ts_host,
+        "tailscale_auth_key": safe_ts_key,
     }
     cfg_json_literal = json.dumps(json.dumps(cfg))
     return textwrap.dedent(
@@ -113,16 +161,23 @@ def build_colab_bootstrap_script(
         import shlex
         import shutil
         import subprocess
+        import tempfile
         import time
         from pathlib import Path
 
         CFG = json.loads({cfg_json_literal})
+        _TS_KEY = CFG.pop("tailscale_auth_key", "").strip() or os.environ.get("GBOX_TS_AUTHKEY", "").strip()
         RUN_DIR = Path("/run/gbox")
-        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        if RUN_DIR.is_symlink():
+            raise RuntimeError("/run/gbox must not be a symlink.")
+        RUN_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(RUN_DIR, 0o700)
 
         def redact(s: str) -> str:
-            return re.sub(r"tskey-[A-Za-z0-9_-]+", "tskey-[REDACTED]", s)
+            out = s
+            if len(_TS_KEY) >= 8 and _TS_KEY in out:
+                out = out.replace(_TS_KEY, "[REDACTED]")
+            return re.sub(r"tskey-[A-Za-z0-9_-]+", "tskey-[REDACTED]", out)
 
         def run_argv(args: list[str], check: bool = True) -> subprocess.CompletedProcess:
             res = subprocess.run(args, text=True, capture_output=True)
@@ -148,6 +203,15 @@ def build_colab_bootstrap_script(
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(value + "\\n")
+
+        def read_ed25519_host_key() -> str:
+            pub = Path("/etc/ssh/ssh_host_ed25519_key.pub")
+            if not pub.exists():
+                return ""
+            parts = pub.read_text(encoding="utf-8").strip().split()
+            if len(parts) >= 2 and parts[0] == "ssh-ed25519":
+                return f"{{parts[0]}} {{parts[1]}}"
+            return ""
 
         def preserve_gpu_env() -> None:
             env_lines = []
@@ -175,8 +239,7 @@ def build_colab_bootstrap_script(
             ssh_dir.mkdir(parents=True, exist_ok=True)
             os.chmod(ssh_dir, 0o700)
             auth_keys = ssh_dir / "authorized_keys"
-            auth_keys.write_text(CFG["ssh_pubkey"] + "\\n", encoding="utf-8")
-            os.chmod(auth_keys, 0o600)
+            write_secret_file(auth_keys, CFG["ssh_pubkey"])
 
             sshd_conf = Path("/etc/ssh/sshd_config.gbox")
             sshd_conf.parent.mkdir(parents=True, exist_ok=True)
@@ -208,31 +271,39 @@ def build_colab_bootstrap_script(
         def setup_cloudflared() -> str:
             cf_bin = Path("/usr/local/bin/cloudflared")
             if not cf_bin.exists():
-                run_argv([
-                    "curl", "-fsSL", "--retry", "3", "--retry-delay", "2",
-                    "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-                    "-o", str(cf_bin),
-                ])
-                os.chmod(cf_bin, 0o755)
+                cf_bin.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=cf_bin.parent, prefix=".cloudflared.", delete=False) as tf:
+                    cf_tmp = Path(tf.name)
+                try:
+                    run_argv([
+                        "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+                        "--retry", "3", "--retry-delay", "2",
+                        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+                        "-o", str(cf_tmp),
+                    ])
+                    os.chmod(cf_tmp, 0o755)
+                    os.replace(cf_tmp, cf_bin)
+                finally:
+                    cf_tmp.unlink(missing_ok=True)
             sh("pkill -f 'cloudflared tunnel' || true", check=False)
             log_path = RUN_DIR / "cloudflared.log"
             if log_path.exists():
                 log_path.unlink()
-            log_file = log_path.open("w", encoding="utf-8")
-            subprocess.Popen(
-                [
-                    str(cf_bin),
-                    "tunnel",
-                    "--no-autoupdate",
-                    "--url",
-                    "ssh://127.0.0.1:22",
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                close_fds=True,
-            )
+            with log_path.open("w", encoding="utf-8") as log_file:
+                subprocess.Popen(
+                    [
+                        str(cf_bin),
+                        "tunnel",
+                        "--no-autoupdate",
+                        "--url",
+                        "ssh://127.0.0.1:22",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    close_fds=True,
+                )
             deadline = time.time() + 60
             hostname = ""
             registered = False
@@ -248,19 +319,28 @@ def build_colab_bootstrap_script(
                         break
                 time.sleep(0.5)
             if not hostname:
-                tail = log_path.read_text(encoding="utf-8", errors="ignore")[-800:] if log_path.exists() else ""
+                tail = redact(log_path.read_text(encoding="utf-8", errors="ignore")[-800:]) if log_path.exists() else ""
                 raise RuntimeError(f"Failed to obtain trycloudflare.com tunnel hostname.\\n{{tail}}")
             if not registered:
                 time.sleep(2)
+            host_key = read_ed25519_host_key()
+            if host_key:
+                print(f"GBOX_READY_SSH_HOSTKEY={{host_key.replace(' ', ':')}}", flush=True)
             print(f"GBOX_READY_SSH_CF={{hostname}}", flush=True)
             return hostname
 
         def setup_tailscale_ssh(ts_key: str) -> str:
             if not shutil.which("tailscale"):
                 installer = RUN_DIR / "ts-install.sh"
-                run_argv(["curl", "-fsSL", "--retry", "3", "--retry-delay", "2", "https://tailscale.com/install.sh", "-o", str(installer)])
-                run_argv(["sh", str(installer)])
-                installer.unlink(missing_ok=True)
+                try:
+                    run_argv([
+                        "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+                        "--retry", "3", "--retry-delay", "2",
+                        "https://tailscale.com/install.sh", "-o", str(installer),
+                    ])
+                    run_argv(["sh", str(installer)])
+                finally:
+                    installer.unlink(missing_ok=True)
             Path("/var/run/tailscale").mkdir(parents=True, exist_ok=True)
             Path("/var/lib/tailscale").mkdir(parents=True, exist_ok=True)
             sh("pkill -x tailscaled || true", check=False)
@@ -305,17 +385,18 @@ def build_colab_bootstrap_script(
             if shutil.which("rex"):
                 return
             installer = RUN_DIR / "rex-install.sh"
-            run_argv([
-                "curl", "-fsSL", "--retry", "3", "--retry-delay", "2",
-                "https://pkgs.superlogical.com/rex/install.sh",
-                "-o", str(installer),
-            ])
             try:
+                run_argv([
+                    "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+                    "--retry", "3", "--retry-delay", "2",
+                    "https://pkgs.superlogical.com/rex/install.sh",
+                    "-o", str(installer),
+                ])
                 run_argv(["sh", str(installer), "--channel", CFG["rex_channel"], "--tarball"])
             finally:
                 installer.unlink(missing_ok=True)
 
-        ts_key = os.environ.get("GBOX_TS_AUTHKEY", "").strip()
+        ts_key = _TS_KEY
 
         if CFG["setup_sshd_tunnel"] == "cloudflared":
             setup_sshd("127.0.0.1")
@@ -376,15 +457,21 @@ def build_kaggle_bootstrap_script(
     idle_mins: int = 30,
 ) -> str:
     """Generate the self-contained Python script pushed as a private Kaggle kernel."""
+    safe_name = validate_box_name(box_name)
     safe_channel = validate_rex_channel(rex_channel)
+    safe_pubkey = _validate_ssh_pubkey(ssh_pubkey)
+    safe_ts_key = _validate_ts_auth_key(tailscale_auth_key)
+    safe_topic = ntfy_topic.strip()
+    if safe_topic and not _NTFY_TOPIC_RE.fullmatch(safe_topic):
+        raise ValueError(f"Invalid ntfy topic: {ntfy_topic!r}")
     cfg = {
-        "box_name": box_name,
-        "ssh_pubkey": ssh_pubkey.strip(),
+        "box_name": safe_name,
+        "ssh_pubkey": safe_pubkey,
         "transport": transport,
         "install_rex": install_rex,
         "rex_channel": safe_channel,
-        "tailscale_auth_key": tailscale_auth_key.strip(),
-        "ntfy_topic": ntfy_topic.strip(),
+        "tailscale_auth_key": safe_ts_key,
+        "ntfy_topic": safe_topic,
         "hmac_secret": hmac_secret.strip(),
         "max_seconds": int(max_hours * 3600),
         "idle_seconds": max(0, int(idle_mins * 60)),
@@ -400,20 +487,35 @@ def build_kaggle_bootstrap_script(
         import shlex
         import shutil
         import subprocess
+        import tempfile
         import time
+        import urllib.error
         import urllib.request
         from pathlib import Path
 
         CFG = json.loads({cfg_json_literal})
+        _SECRETS = [v for v in (CFG.get("tailscale_auth_key", ""), CFG.get("hmac_secret", "")) if isinstance(v, str) and len(v) >= 8]
         RUN_DIR = Path("/run/gbox")
-        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        if RUN_DIR.is_symlink():
+            raise RuntimeError("/run/gbox must not be a symlink.")
+        RUN_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(RUN_DIR, 0o700)
         STOP_FILES = [RUN_DIR / "stop", Path("/tmp/.gbox_stop")]
         KEEPALIVE_FILES = [RUN_DIR / "keepalive", Path("/tmp/.gbox_keepalive")]
         CHILDREN: list[subprocess.Popen] = []
 
+        class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                raise urllib.error.URLError("Refusing redirect on ntfy publish.")
+
+        _NTFY_OPENER = urllib.request.build_opener(_RejectRedirects())
+
         def redact(s: str) -> str:
-            return re.sub(r"tskey-[A-Za-z0-9_-]+", "tskey-[REDACTED]", s)
+            out = s
+            for secret in _SECRETS:
+                if secret in out:
+                    out = out.replace(secret, "[REDACTED]")
+            return re.sub(r"tskey-[A-Za-z0-9_-]+", "tskey-[REDACTED]", out)
 
         def log(msg: str) -> None:
             print(redact(msg), flush=True)
@@ -462,6 +564,15 @@ def build_kaggle_bootstrap_script(
                     with bashrc.open("a", encoding="utf-8") as f:
                         f.write("\\n[ -f /etc/profile.d/gbox-gpu-env.sh ] && . /etc/profile.d/gbox-gpu-env.sh\\n")
 
+        def read_ed25519_host_key() -> str:
+            pub = Path("/etc/ssh/ssh_host_ed25519_key.pub")
+            if not pub.exists():
+                return ""
+            parts = pub.read_text(encoding="utf-8").strip().split()
+            if len(parts) >= 2 and parts[0] == "ssh-ed25519":
+                return f"{{parts[0]}} {{parts[1]}}"
+            return ""
+
         def setup_sshd(listen_addr: str) -> None:
             preserve_gpu_env()
             if not shutil.which("sshd"):
@@ -474,8 +585,7 @@ def build_kaggle_bootstrap_script(
             ssh_dir.mkdir(parents=True, exist_ok=True)
             os.chmod(ssh_dir, 0o700)
             auth_keys = ssh_dir / "authorized_keys"
-            auth_keys.write_text(CFG["ssh_pubkey"] + "\\n", encoding="utf-8")
-            os.chmod(auth_keys, 0o600)
+            write_secret_file(auth_keys, CFG["ssh_pubkey"])
 
             sshd_conf = Path("/etc/ssh/sshd_config.gbox")
             sshd_conf.parent.mkdir(parents=True, exist_ok=True)
@@ -510,12 +620,13 @@ def build_kaggle_bootstrap_script(
             if not shutil.which("rex"):
                 log(f"[gbox] Installing Superlogical Rex (channel={{CFG['rex_channel']}})...")
                 installer = RUN_DIR / "rex-install.sh"
-                run_argv([
-                    "curl", "-fsSL", "--retry", "3", "--retry-delay", "2",
-                    "https://pkgs.superlogical.com/rex/install.sh",
-                    "-o", str(installer),
-                ])
                 try:
+                    run_argv([
+                        "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+                        "--retry", "3", "--retry-delay", "2",
+                        "https://pkgs.superlogical.com/rex/install.sh",
+                        "-o", str(installer),
+                    ])
                     run_argv(["sh", str(installer), "--channel", CFG["rex_channel"], "--tarball"])
                 finally:
                     installer.unlink(missing_ok=True)
@@ -555,31 +666,39 @@ def build_kaggle_bootstrap_script(
             finally:
                 key_path.unlink(missing_ok=True)
 
-        def setup_cloudflared() -> str:
+        def setup_cloudflared() -> tuple[str, str]:
             cf_bin = Path("/usr/local/bin/cloudflared")
             if not cf_bin.exists():
                 log("[gbox] Installing cloudflared...")
-                run_argv([
-                    "curl", "-fsSL", "--retry", "3", "--retry-delay", "2",
-                    "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-                    "-o", str(cf_bin),
-                ])
-                os.chmod(cf_bin, 0o755)
+                cf_bin.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=cf_bin.parent, prefix=".cloudflared.", delete=False) as tf:
+                    cf_tmp = Path(tf.name)
+                try:
+                    run_argv([
+                        "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+                        "--retry", "3", "--retry-delay", "2",
+                        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+                        "-o", str(cf_tmp),
+                    ])
+                    os.chmod(cf_tmp, 0o755)
+                    os.replace(cf_tmp, cf_bin)
+                finally:
+                    cf_tmp.unlink(missing_ok=True)
             log("[gbox] Starting Cloudflare quick tunnel for ssh://127.0.0.1:22...")
             log_path = RUN_DIR / "cloudflared.log"
-            log_file = log_path.open("w", encoding="utf-8")
-            proc = subprocess.Popen(
-                [
-                    str(cf_bin),
-                    "tunnel",
-                    "--no-autoupdate",
-                    "--url",
-                    "ssh://127.0.0.1:22",
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=log_file,
-                stderr=subprocess.STDOUT,
-            )
+            with log_path.open("w", encoding="utf-8") as log_file:
+                proc = subprocess.Popen(
+                    [
+                        str(cf_bin),
+                        "tunnel",
+                        "--no-autoupdate",
+                        "--url",
+                        "ssh://127.0.0.1:22",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                )
             CHILDREN.append(proc)
             deadline = time.time() + 60
             hostname = ""
@@ -601,16 +720,25 @@ def build_kaggle_bootstrap_script(
                 raise RuntimeError("Failed to obtain trycloudflare.com tunnel hostname.")
             if not registered:
                 time.sleep(2)
+            host_key = read_ed25519_host_key()
+            if host_key:
+                log(f"GBOX_READY_SSH_HOSTKEY={{host_key.replace(' ', ':')}}")
             log(f"GBOX_READY_SSH_CF={{hostname}}")
-            return hostname
+            return hostname, host_key
 
         def setup_tailscale_ssh() -> str:
             log("[gbox] Installing Tailscale (userspace networking)...")
             if not shutil.which("tailscale"):
                 installer = RUN_DIR / "ts-install.sh"
-                run_argv(["curl", "-fsSL", "--retry", "3", "--retry-delay", "2", "https://tailscale.com/install.sh", "-o", str(installer)])
-                run_argv(["sh", str(installer)])
-                installer.unlink(missing_ok=True)
+                try:
+                    run_argv([
+                        "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+                        "--retry", "3", "--retry-delay", "2",
+                        "https://tailscale.com/install.sh", "-o", str(installer),
+                    ])
+                    run_argv(["sh", str(installer)])
+                finally:
+                    installer.unlink(missing_ok=True)
             Path("/var/run/tailscale").mkdir(parents=True, exist_ok=True)
             Path("/var/lib/tailscale").mkdir(parents=True, exist_ok=True)
             ts_proc = subprocess.Popen(
@@ -664,9 +792,9 @@ def build_kaggle_bootstrap_script(
             secret = CFG.get("hmac_secret", "")
             signed = dict(payload)
             if secret:
-                canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
                 signed["sig"] = hmac.new(secret.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
-            data = json.dumps(signed).encode("utf-8")
+            data = json.dumps(signed, allow_nan=False).encode("utf-8")
             req = urllib.request.Request(
                 f"https://ntfy.sh/{{topic}}",
                 data=data,
@@ -675,7 +803,7 @@ def build_kaggle_bootstrap_script(
             )
             for _ in range(3):
                 try:
-                    with urllib.request.urlopen(req, timeout=10):
+                    with _NTFY_OPENER.open(req, timeout=10):
                         return
                 except Exception:
                     time.sleep(1)
@@ -714,7 +842,10 @@ def build_kaggle_bootstrap_script(
                 if use_ts:
                     ready["ssh_ts"] = setup_tailscale_ssh()
                 else:
-                    ready["ssh_cf"] = setup_cloudflared()
+                    cf_host, cf_host_key = setup_cloudflared()
+                    ready["ssh_cf"] = cf_host
+                    if cf_host_key:
+                        ready["ssh_host_key"] = cf_host_key
                 rex_marker = setup_rex()
                 if rex_marker:
                     ready["rex"] = rex_marker

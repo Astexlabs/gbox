@@ -6,21 +6,23 @@ import os
 import re
 import shutil
 import subprocess
-import tempfile
 from pathlib import Path
 from typing import Callable
 
 from gbox.bootstrap import build_colab_bootstrap_script
 from gbox.config import BoxRecord, GboxConfig, redact_secrets
 from gbox.net import probe_ssh, wait_for_dns
-from gbox.rex_client import RexError, find_rex_binary, register_host, unregister_host
+from gbox.rex_client import RexError, find_rex_binary, register_host, unregister_host, validate_rex_endpoint
 from gbox.ssh_config import (
     clear_known_host,
     format_cloudflared_ssh_block,
     format_colab_ssh_block,
     format_tailscale_ssh_block,
+    pin_known_host,
     remove_ssh_block,
     upsert_ssh_block,
+    validate_hostname,
+    validate_ssh_host_key,
 )
 
 COLAB_GPUS: tuple[str, ...] = ("T4", "L4", "G4", "A100", "H100")
@@ -58,10 +60,17 @@ def require_colab_binary() -> str:
     return binary
 
 
-def _run_colab(args: list[str], *, timeout: float = 180.0, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _run_colab(
+    args: list[str],
+    *,
+    timeout: float = 180.0,
+    check: bool = True,
+    input_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
     binary = require_colab_binary()
     proc = subprocess.run(
         [binary, *args],
+        input=input_text,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -118,6 +127,7 @@ def spawn_colab(
         ) from exc
 
     # Everything after `colab new` rolls back the remote runtime + local SSH/Rex on failure
+    pinned_host = ""
     try:
         need_sshd_tunnel: str | None = None
         effective_transport = "colab"
@@ -153,11 +163,13 @@ def spawn_colab(
 
         tunnel_hostname = ""
         ts_hostname = ""
+        ssh_host_key = ""
         rex_ts_url = ""
 
         if need_sshd_tunnel or install_rex:
             use_rex_ts = effective_transport == "tailscale" and bool(ts_key)
             ts_host = f"{name}-rex" if use_rex_ts else None
+            pass_ts_key = ts_key if (need_sshd_tunnel == "tailscale" or use_rex_ts) else ""
             status(f"Bootstrapping '{name}' ({effective_transport}" + (" + Rex" if install_rex else "") + ")...")
             script = build_colab_bootstrap_script(
                 box_name=name,
@@ -166,38 +178,47 @@ def spawn_colab(
                 install_rex=install_rex,
                 rex_channel=cfg.rex_channel,
                 tailscale_hostname=ts_host,
+                tailscale_auth_key=pass_ts_key,
             )
-            with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
-                tf.write(script)
-                script_path = Path(tf.name)
-            try:
-                exec_args = ["exec", "-s", name, "--timeout", "300", "-f", str(script_path)]
-                if ts_key and (need_sshd_tunnel == "tailscale" or use_rex_ts):
-                    exec_args.extend(["--env", f"GBOX_TS_AUTHKEY={ts_key}"])
-                res = _run_colab(exec_args, timeout=330.0)
-                out = res.stdout
-                m_cf = re.search(r"GBOX_READY_SSH_CF=([^\s\"'\\]+)", out)
-                if m_cf:
-                    tunnel_hostname = m_cf.group(1)
-                m_ts = re.search(r"GBOX_READY_SSH_TS=([^\s\"'\\]+)", out)
-                if m_ts:
-                    ts_hostname = m_ts.group(1)
-                m_rex = re.search(r"GBOX_READY_REX=([^\s\"'\\]+)", out)
-                if m_rex and m_rex.group(1).startswith("https://"):
-                    rex_ts_url = m_rex.group(1)
-            finally:
-                script_path.unlink(missing_ok=True)
+            exec_args = ["exec", "-s", name, "--timeout", "300"]
+            res = _run_colab(exec_args, timeout=330.0, input_text=script)
+            out = res.stdout.replace("\r\n", "\n").replace("\r", "\n")
+
+            def _last_marker(key: str) -> str:
+                matches = re.findall(rf"^{key}=([^\s\"'\\]+)$", out, re.MULTILINE)
+                return matches[-1] if matches else ""
+
+            if effective_transport == "cloudflared":
+                raw_cf = _last_marker("GBOX_READY_SSH_CF")
+                if raw_cf:
+                    tunnel_hostname = validate_hostname(raw_cf, required_suffix=".trycloudflare.com")
+                raw_hk = _last_marker("GBOX_READY_SSH_HOSTKEY")
+                if raw_hk and ":" in raw_hk:
+                    key_type, key_b64 = raw_hk.split(":", 1)
+                    ssh_host_key = validate_ssh_host_key(f"{key_type} {key_b64}")
+            elif effective_transport == "tailscale":
+                raw_ts = _last_marker("GBOX_READY_SSH_TS")
+                if raw_ts:
+                    ts_hostname = validate_hostname(raw_ts)
+            if use_rex_ts:
+                raw_rex = _last_marker("GBOX_READY_REX")
+                if raw_rex and raw_rex != "ssh":
+                    rex_ts_url = validate_rex_endpoint(raw_rex, required_suffix=".ts.net")
 
         if effective_transport == "cloudflared":
             if not tunnel_hostname:
                 raise ColabError("Colab bootstrap did not report a trycloudflare.com tunnel hostname.")
-            clear_known_host(tunnel_hostname)
+            if not ssh_host_key:
+                raise ColabError("Colab bootstrap did not report an SSH host key for cloudflared pinning.")
+            pinned_host = tunnel_hostname
+            pin_known_host(tunnel_hostname, ssh_host_key)
             upsert_ssh_block(
                 name,
                 format_cloudflared_ssh_block(
                     name=name,
                     tunnel_hostname=tunnel_hostname,
                     identity_file=identity_file,
+                    pinned_host_key=True,
                 ),
             )
             status(f"Waiting for DNS propagation of '{tunnel_hostname}'...")
@@ -228,6 +249,8 @@ def spawn_colab(
             _run_colab(["stop", "-s", name], check=False, timeout=30.0)
         except Exception:
             pass
+        if pinned_host:
+            clear_known_host(pinned_host)
         remove_ssh_block(name)
         unregister_host(name)
         raise

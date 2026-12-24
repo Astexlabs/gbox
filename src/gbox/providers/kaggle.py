@@ -16,14 +16,16 @@ from typing import Callable
 from gbox.bootstrap import build_kaggle_bootstrap_script
 from gbox.config import BoxRecord, GboxConfig, redact_secrets
 from gbox.net import poll_ntfy_rendezvous, probe_ssh, wait_for_dns
-from gbox.rex_client import RexError, find_rex_binary, register_host, unregister_host
+from gbox.rex_client import RexError, find_rex_binary, register_host, unregister_host, validate_rex_endpoint
 from gbox.ssh_config import (
     clear_known_host,
     format_cloudflared_ssh_block,
     format_tailscale_ssh_block,
+    pin_known_host,
     remove_ssh_block,
     upsert_ssh_block,
     validate_hostname,
+    validate_ssh_host_key,
 )
 
 KAGGLE_ACCELERATORS: dict[str, str] = {
@@ -279,6 +281,7 @@ def spawn_kaggle(
         _run_kaggle(push_args, timeout=120.0)
 
     # Everything after push rolls back the Kaggle kernel + local SSH/Rex on failure
+    pinned_host = ""
     try:
         status(f"Waiting for Kaggle kernel '{kernel_ref}' to boot and open tunnel...")
         boot_start = time.time()
@@ -317,18 +320,30 @@ def spawn_kaggle(
                 status(f"Kaggle status ({elapsed_str}): {last_state}")
 
             payload = poll_ntfy_rendezvous(ntfy_topic, hmac_secret=hmac_secret, timeout=3.0)
-            if payload and payload.get("ready"):
-                if payload.get("ssh_cf"):
-                    markers["GBOX_READY_SSH_CF"] = validate_hostname(
-                        str(payload["ssh_cf"]), required_suffix=".trycloudflare.com"
-                    )
-                if payload.get("ssh_ts"):
-                    markers["GBOX_READY_SSH_TS"] = validate_hostname(str(payload["ssh_ts"]))
-                if payload.get("rex"):
-                    markers["GBOX_READY_REX"] = str(payload["rex"])
+            if payload and payload.get("ready") is True:
+                if effective_transport == "cloudflared":
+                    cf_val = payload.get("ssh_cf")
+                    if isinstance(cf_val, str) and cf_val:
+                        markers["GBOX_READY_SSH_CF"] = validate_hostname(
+                            cf_val, required_suffix=".trycloudflare.com"
+                        )
+                    hk_val = payload.get("ssh_host_key")
+                    if isinstance(hk_val, str) and hk_val:
+                        markers["GBOX_READY_SSH_HOSTKEY"] = validate_ssh_host_key(hk_val)
+                elif effective_transport == "tailscale":
+                    ts_val = payload.get("ssh_ts")
+                    if isinstance(ts_val, str) and ts_val:
+                        markers["GBOX_READY_SSH_TS"] = validate_hostname(ts_val)
+                rex_val = payload.get("rex")
+                if isinstance(rex_val, str) and rex_val:
+                    if rex_val == "ssh":
+                        markers["GBOX_READY_REX"] = "ssh"
+                    elif effective_transport == "tailscale":
+                        markers["GBOX_READY_REX"] = validate_rex_endpoint(
+                            rex_val, required_suffix=".ts.net"
+                        )
                 markers["GBOX_READY_ALL"] = "1"
                 break
-
             time.sleep(2.0)
         else:
             tail = _fetch_kaggle_log_tail(kernel_ref)
@@ -345,6 +360,7 @@ def spawn_kaggle(
 
         tunnel_hostname = markers.get("GBOX_READY_SSH_CF", "")
         ts_hostname = markers.get("GBOX_READY_SSH_TS", "")
+        ssh_host_key = markers.get("GBOX_READY_SSH_HOSTKEY", "")
         rex_marker = markers.get("GBOX_READY_REX", "")
         rex_ts_url = rex_marker if rex_marker.startswith("https://") else ""
 
@@ -357,11 +373,17 @@ def spawn_kaggle(
                 identity_file=identity_file,
             )
         elif tunnel_hostname:
-            clear_known_host(tunnel_hostname)
+            if not ssh_host_key:
+                raise KaggleError(
+                    "Kaggle readiness payload did not include an SSH host key for cloudflared pinning."
+                )
+            pinned_host = tunnel_hostname
+            pin_known_host(tunnel_hostname, ssh_host_key)
             ssh_block = format_cloudflared_ssh_block(
                 name=name,
                 tunnel_hostname=tunnel_hostname,
                 identity_file=identity_file,
+                pinned_host_key=True,
             )
         else:
             raise KaggleError(f"Kaggle kernel booted but no SSH endpoint was reported: {markers}")
@@ -382,6 +404,8 @@ def spawn_kaggle(
             _run_kaggle(["kernels", "delete", "-y", kernel_ref], check=False, timeout=30.0)
         except Exception:
             pass
+        if pinned_host:
+            clear_known_host(pinned_host)
         remove_ssh_block(name)
         unregister_host(name)
         raise
