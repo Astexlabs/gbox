@@ -65,17 +65,21 @@ class _FakeResponse:
     def __exit__(self, *_args: object) -> None:
         return None
 
-    def read(self) -> bytes:
-        return self._body
+    def read(self, size: int = -1) -> bytes:
+        return self._body if size < 0 else self._body[:size]
 
 
-def _fake_urlopen(releases_body: bytes | None, main_body: str | None):
+def _fake_urlopen(releases_body: bytes | None, main_body: str | None, commit_sha: str | None = None):
     def fake(request, timeout=None):
         url = request.full_url
         if "releases" in url:
             if releases_body is None:
                 raise urllib.error.HTTPError(url, 404, "not found", {}, None)
             return _FakeResponse(releases_body)
+        if "commits/" in url:
+            if commit_sha is None:
+                raise urllib.error.HTTPError(url, 404, "not found", {}, None)
+            return _FakeResponse(json.dumps({"sha": commit_sha}).encode())
         if main_body is None:
             raise urllib.error.HTTPError(url, 404, "not found", {}, None)
         return _FakeResponse(main_body.encode())
@@ -85,24 +89,25 @@ def _fake_urlopen(releases_body: bytes | None, main_body: str | None):
 
 def test_fetch_latest_version_from_release_tag(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        updater.urllib.request,
-        "urlopen",
+        updater._HTTPS_OPENER,
+        "open",
         _fake_urlopen(json.dumps({"tag_name": "v0.2.0"}).encode(), None),
     )
     assert updater.fetch_latest_version() == "0.2.0"
 
 
 def test_fetch_latest_version_falls_back_to_main(monkeypatch: pytest.MonkeyPatch) -> None:
+    sha = "a" * 40
     monkeypatch.setattr(
-        updater.urllib.request,
-        "urlopen",
-        _fake_urlopen(None, '__version__ = "0.3.1"\n'),
+        updater._HTTPS_OPENER,
+        "open",
+        _fake_urlopen(None, '__version__ = "0.3.1"\n', commit_sha=sha),
     )
-    assert updater.fetch_latest_version() == "0.3.1"
+    assert updater.fetch_latest_ref() == ("0.3.1", sha)
 
 
 def test_fetch_latest_version_none_when_both_fail(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(updater.urllib.request, "urlopen", _fake_urlopen(None, None))
+    monkeypatch.setattr(updater._HTTPS_OPENER, "open", _fake_urlopen(None, None))
     assert updater.fetch_latest_version() is None
 
 

@@ -114,7 +114,20 @@ app.add_typer(lightning_app, name="lightning")
 
 console = Console()
 err_console = Console(stderr=True)
-_ANSI_CTRL_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|[\x00-\x1f\x7f]")
+_ANSI_CTRL_RE = re.compile(
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b[@-Z\\-_]"
+    r"|[\x00-\x1f\x7f-\x9f]"
+)
+_ANSI_MULTILINE_RE = re.compile(
+    r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)"
+    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"
+    r"|\x1b[@-Z\\-_]"
+    r"|[\x00-\x09\x0b-\x1f\x7f-\x9f]"
+)
 _KAGGLE_POLL_RE = re.compile(r"^Kaggle status \(([^)]*)\): (.*)$")
 
 
@@ -220,7 +233,8 @@ def _maybe_autoupdate() -> None:
         if not updater.should_check():
             return
         subprocess.Popen(
-            [sys.executable, "-m", "gbox.cli", "_autoupdate"],
+            [sys.executable, "-E", "-P", "-m", "gbox.cli", "_autoupdate"],
+            cwd="/",
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -234,6 +248,8 @@ def _start_update_loader(latest: str) -> Callable[[bool, str | None], None]:
         tty = open("/dev/tty", "w", encoding="utf-8")
     except OSError:
         return lambda _ok, _ver: None
+    safe_latest = _ANSI_CTRL_RE.sub("", redact_secrets(str(latest)))
+    safe_repo = _ANSI_CTRL_RE.sub("", redact_secrets(str(updater.UPDATE_REPO_URL)))
     stop = threading.Event()
     frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -241,7 +257,7 @@ def _start_update_loader(latest: str) -> Callable[[bool, str | None], None]:
         index = 0
         while not stop.is_set():
             try:
-                tty.write(f"\r\x1b[2K{frames[index % len(frames)]} auto updating gbox to {latest}…")
+                tty.write(f"\r\x1b[2K{frames[index % len(frames)]} auto updating gbox to {safe_latest}…")
                 tty.flush()
             except OSError:
                 return
@@ -256,10 +272,10 @@ def _start_update_loader(latest: str) -> Callable[[bool, str | None], None]:
         thread.join(timeout=2)
         try:
             if ok:
-                tty.write(f"\r\x1b[2K✓ gbox updated to {latest} — takes effect on next run\n")
+                tty.write(f"\r\x1b[2K✓ gbox updated to {safe_latest} — takes effect on next run\n")
             else:
                 tty.write(
-                    f"\r\x1b[2K✗ auto-update failed — update manually with: uv tool install --force {updater.UPDATE_REPO_URL}\n"
+                    f"\r\x1b[2K✗ auto-update failed — update manually with: uv tool install --force {safe_repo}\n"
                 )
             tty.flush()
             tty.close()
@@ -309,14 +325,15 @@ def update(
     """Check for a newer gbox version and update in place (via uv)."""
     try:
         with console.status("[cyan]Checking for updates…[/cyan]"):
-            latest = updater.fetch_latest_version()
+            found = updater.fetch_latest_ref()
     except Exception:
-        latest = None
-    if latest is None:
+        found = None
+    if found is None:
         _print_error(
             f"Could not check for updates. Check your network, or update manually with: uv tool install --force {updater.UPDATE_REPO_URL}"
         )
         raise typer.Exit(1)
+    latest, ref = found
     updater.write_state(time.time(), latest)
     if not updater.is_newer(latest, __version__):
         console.print(f"[green]✓[/green] gbox is up to date ({__version__}).")
@@ -330,8 +347,8 @@ def update(
     result = None
     with console.status(f"[cyan]Updating gbox to {escape(latest)}…[/cyan]"):
         try:
-            result = updater.default_install()
-        except (OSError, subprocess.SubprocessError) as exc:
+            result = updater.default_install(ref=ref)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
             install_exc = exc
     if install_exc is not None:
         detail = _ANSI_CTRL_RE.sub("", redact_secrets(str(install_exc)))
@@ -1059,7 +1076,7 @@ def _stop_one(rec: BoxRecord) -> tuple[BoxRecord, bool, str]:
 
 
 def _print_error(message: object) -> None:
-    cleaned = _ANSI_CTRL_RE.sub("", redact_secrets(str(message)))
+    cleaned = _ANSI_MULTILINE_RE.sub("", redact_secrets(str(message)))
     err_console.print(f"[bold red]Error:[/bold red] {escape(cleaned)}")
 
 
@@ -1120,13 +1137,15 @@ def stop(
             if remote_ok:
                 console.print(f"[green]Stopped and cleaned up '{name_display}'.[/green]")
             else:
+                safe_detail = escape(_ANSI_MULTILINE_RE.sub("", redact_secrets(detail)))
                 console.print(
-                    f"[yellow]Force-removed '{name_display}' locally (remote stop warning: {detail}).[/yellow]"
+                    f"[yellow]Force-removed '{name_display}' locally (remote stop warning: {safe_detail}).[/yellow]"
                 )
         else:
             had_error = True
+            safe_detail = escape(_ANSI_MULTILINE_RE.sub("", redact_secrets(detail)))
             err_console.print(
-                f"[red]Remote stop failed for '{name_display}': {detail}[/red]\n"
+                f"[red]Remote stop failed for '{name_display}': {safe_detail}[/red]\n"
                 f"  Kept local record. Retry with `gbox box rm {name_display}` or `gbox box rm --force {name_display}`."
             )
 
@@ -1193,7 +1212,7 @@ def prune(
         else:
             had_error = True
             err_console.print(
-                f"[red]Remote stop failed for '{name_display}': {escape(redact_secrets(detail))}[/red]\n"
+                f"[red]Remote stop failed for '{name_display}': {escape(_ANSI_MULTILINE_RE.sub('', redact_secrets(detail)))}[/red]\n"
                 f"  Kept local record. Retry with `gbox box rm {name_display}` or `gbox box rm --force {name_display}`."
             )
     if pruned:
@@ -1218,16 +1237,16 @@ def logs(
     if rec.provider == "kaggle":
         try:
             output = fetch_kaggle_logs(rec)
-            console.print(output or "[dim](no logs yet)[/dim]")
+            console.print(escape(_ANSI_MULTILINE_RE.sub("", output)) if output else "[dim](no logs yet)[/dim]")
         except (KaggleError, subprocess.SubprocessError, OSError) as exc:
-            err_console.print(f"[red]{redact_secrets(str(exc))}[/red]")
+            err_console.print(f"[red]{escape(_ANSI_MULTILINE_RE.sub('', redact_secrets(str(exc))))}[/red]")
             raise typer.Exit(1)
     elif rec.provider == "lightning":
         try:
             output = fetch_lightning_logs(rec)
-            console.print(escape(redact_secrets(output)) if output else "[dim](no status data)[/dim]")
+            console.print(escape(_ANSI_MULTILINE_RE.sub("", redact_secrets(output))) if output else "[dim](no status data)[/dim]")
         except (LightningError, subprocess.SubprocessError, OSError) as exc:
-            err_console.print(f"[red]{escape(redact_secrets(str(exc)))}[/red]")
+            err_console.print(f"[red]{escape(_ANSI_MULTILINE_RE.sub('', redact_secrets(str(exc))))}[/red]")
             raise typer.Exit(1)
     else:
         try:
@@ -1239,7 +1258,7 @@ def logs(
             )
             raise typer.Exit(proc.returncode)
         except (ColabError, subprocess.SubprocessError, OSError) as exc:
-            err_console.print(f"[red]{exc}[/red]")
+            err_console.print(f"[red]{escape(_ANSI_MULTILINE_RE.sub('', redact_secrets(str(exc))))}[/red]")
             raise typer.Exit(1)
 
 
@@ -1272,7 +1291,7 @@ def config_set(
     """Set a gbox configuration value."""
     if key not in GboxConfig.__dataclass_fields__:
         valid = ", ".join(GboxConfig.__dataclass_fields__)
-        err_console.print(f"[red]Unknown key '{key}'. Valid keys: {valid}[/red]")
+        err_console.print(f"[red]Unknown key '{_safe_cell(key)}'. Valid keys: {valid}[/red]")
         raise typer.Exit(1)
 
     cfg = load_config()
@@ -1322,7 +1341,7 @@ def config_set(
     if key == "ssh_key" and typed_val == "":
         console.print("[green]Reset ssh_key to auto-detection.[/green]")
     else:
-        shown = "***" if key == "tailscale_auth_key" else escape(str(typed_val))
+        shown = "***" if key == "tailscale_auth_key" else escape(_ANSI_CTRL_RE.sub("", str(typed_val)))
         console.print(f"[green]Set {key} = {shown}[/green]")
     _maybe_autoupdate()
 
@@ -1334,7 +1353,7 @@ def config_unset(
     """Reset a gbox configuration value to its default."""
     if key not in GboxConfig.__dataclass_fields__:
         valid = ", ".join(GboxConfig.__dataclass_fields__)
-        err_console.print(f"[red]Unknown key '{key}'. Valid keys: {valid}[/red]")
+        err_console.print(f"[red]Unknown key '{_safe_cell(key)}'. Valid keys: {valid}[/red]")
         raise typer.Exit(1)
     cfg = load_config()
     default_val = getattr(GboxConfig(), key)
@@ -1437,10 +1456,10 @@ def _render_usage(prov: str | None) -> None:
         ctable.add_column("Metric", style="bold cyan")
         ctable.add_column("Value")
         if err:
-            ctable.add_row("Error", f"[red]{err}[/red]")
+            ctable.add_row("Error", f"[red]{_safe_cell(redact_secrets(err))}[/red]")
         elif rows:
             for k, v in rows:
-                ctable.add_row(k, v)
+                ctable.add_row(_safe_cell(k), _safe_cell(v))
         else:
             ctable.add_row("Status", "[dim]No usage data returned[/dim]")
         console.print(ctable)
@@ -1454,15 +1473,15 @@ def _render_usage(prov: str | None) -> None:
         ktable.add_column("Total", justify="right")
         ktable.add_column("Refreshes")
         if kerr:
-            ktable.add_row("Error", "-", "-", "-", f"[red]{kerr}[/red]")
+            ktable.add_row("Error", "-", "-", "-", f"[red]{_safe_cell(redact_secrets(kerr))}[/red]")
         elif krows:
             for r in krows:
                 ktable.add_row(
-                    r["resource"],
-                    r["used"],
-                    r["remaining"],
-                    r["total"],
-                    r["refreshAt"],
+                    _safe_cell(r["resource"]),
+                    _safe_cell(r["used"]),
+                    _safe_cell(r["remaining"]),
+                    _safe_cell(r["total"]),
+                    _safe_cell(r["refreshAt"]),
                 )
         else:
             ktable.add_row("-", "-", "-", "-", "[dim]No quota data returned[/dim]")
@@ -1502,27 +1521,75 @@ def _render_usage(prov: str | None) -> None:
 
         credits = lightning_res.get("credits", [])
         credits_error = lightning_res.get("credits_error")
-        lctable = Table(title="Lightning AI Monthly Credits")
-        lctable.add_column("Period", style="bold cyan")
-        lctable.add_column("Purchased", justify="right")
-        lctable.add_column("Remaining", justify="right", style="green")
-        if credits_error:
-            lctable.add_row("Error", "-", f"[red]{_safe_cell(credits_error)}[/red]")
-        elif isinstance(credits, list) and credits:
-            for row in credits:
-                if not isinstance(row, dict):
-                    continue
-                period = str(row.get("period_start") or "")[:10] or "-"
-                purchased = row.get("total_credits_purchased")
-                remaining = row.get("total_credits_remaining")
-                lctable.add_row(
-                    _safe_cell(period),
-                    "-" if purchased is None else _safe_cell(purchased),
-                    "-" if remaining is None else _safe_cell(remaining),
-                )
+        activity = lightning_res.get("activity")
+        if isinstance(activity, dict) and not credits and not credits_error:
+            org = _safe_cell(activity.get("org") or "-")
+            since = _safe_cell(str(activity.get("period_start") or "")[:10] or "-")
+            atable = Table(title=f"Lightning AI Billing Activity ({org}, since {since})")
+            atable.add_column("Resource", style="bold cyan")
+            atable.add_column("Type")
+            atable.add_column("Time", justify="right")
+            atable.add_column("Cost", justify="right")
+            atable.add_column("Saved", justify="right", style="green")
+            usage_rows = activity.get("usage")
+            if isinstance(usage_rows, list) and usage_rows:
+                for row in usage_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    secs = row.get("billed_time_seconds")
+                    if isinstance(secs, (int, float)) and secs >= 3600:
+                        time_label = f"{int(secs) // 3600}h {(int(secs) % 3600) // 60}m"
+                    elif isinstance(secs, (int, float)) and secs >= 60:
+                        time_label = f"{int(secs) // 60}m {int(secs) % 60}s"
+                    elif isinstance(secs, (int, float)):
+                        time_label = f"{int(secs)}s"
+                    else:
+                        time_label = "-"
+                    cost = row.get("cost")
+                    saved = row.get("saved_cost")
+                    atable.add_row(
+                        _safe_cell(row.get("resource_name") or "-"),
+                        _safe_cell(row.get("resource_type") or "-"),
+                        _safe_cell(time_label),
+                        "-" if cost is None else f"${cost:.2f}",
+                        "-" if saved is None else f"${saved:.2f}",
+                    )
+            else:
+                atable.add_row("-", "-", "-", "-", "[dim]No activity this month[/dim]")
+            total_cost = activity.get("total_cost")
+            total_saved = activity.get("total_saved_cost")
+            atable.add_row(
+                "[bold]Total[/bold]",
+                "",
+                "",
+                "-" if total_cost is None else f"[bold]${total_cost:.2f}[/bold]",
+                "-" if total_saved is None else f"[bold]${total_saved:.2f}[/bold]",
+            )
+            console.print(atable)
+            if activity.get("has_more"):
+                console.print("[dim]Showing first page of billing activity.[/dim]")
         else:
-            lctable.add_row("-", "-", "[dim]No credit data returned[/dim]")
-        console.print(lctable)
+            lctable = Table(title="Lightning AI Monthly Credits")
+            lctable.add_column("Period", style="bold cyan")
+            lctable.add_column("Purchased", justify="right")
+            lctable.add_column("Remaining", justify="right", style="green")
+            if credits_error:
+                lctable.add_row("Error", "-", f"[red]{_safe_cell(credits_error)}[/red]")
+            elif isinstance(credits, list) and credits:
+                for row in credits:
+                    if not isinstance(row, dict):
+                        continue
+                    period = str(row.get("period_start") or "")[:10] or "-"
+                    purchased = row.get("total_credits_purchased")
+                    remaining = row.get("total_credits_remaining")
+                    lctable.add_row(
+                        _safe_cell(period),
+                        "-" if purchased is None else _safe_cell(purchased),
+                        "-" if remaining is None else _safe_cell(remaining),
+                    )
+            else:
+                lctable.add_row("-", "-", "[dim]No credit data returned[/dim]")
+            console.print(lctable)
 
 
 @app.command()
@@ -1575,7 +1642,7 @@ def doctor() -> None:
             ver = f_ver.result() or "installed"
             ts_dom = f_ts.result()
         extra = f" · tailnet: {ts_dom}" if ts_dom else ""
-        table.add_row("Rex CLI", "[green]OK[/green]", f"{ver} ({rex_bin}){extra}")
+        table.add_row("Rex CLI", "[green]OK[/green]", _safe_cell(f"{ver} ({rex_bin}){extra}"))
     else:
         table.add_row("Rex CLI", "[red]MISSING[/red]", "Install Rex.app or symlink `rex` to ~/.local/bin")
 
@@ -1583,16 +1650,16 @@ def doctor() -> None:
     table.add_row(
         "Colab CLI",
         "[green]OK[/green]" if colab_bin else "[red]MISSING[/red]",
-        colab_bin or "uv tool install google-colab-cli",
+        _safe_cell(colab_bin) if colab_bin else "uv tool install google-colab-cli",
     )
 
     kaggle_bin = shutil.which("kaggle")
     if kaggle_bin:
         try:
             k_user = detect_kaggle_username()
-            table.add_row("Kaggle CLI", "[green]OK[/green]", f"{kaggle_bin} (user: {k_user})")
+            table.add_row("Kaggle CLI", "[green]OK[/green]", _safe_cell(f"{kaggle_bin} (user: {k_user})"))
         except KaggleError as exc:
-            table.add_row("Kaggle CLI", "[yellow]WARN[/yellow]", str(exc))
+            table.add_row("Kaggle CLI", "[yellow]WARN[/yellow]", _safe_cell(redact_secrets(str(exc))))
     else:
         table.add_row("Kaggle CLI", "[red]MISSING[/red]", "uv tool install kaggle")
 
@@ -1619,7 +1686,7 @@ def doctor() -> None:
     table.add_row(
         "cloudflared",
         "[green]OK[/green]" if cf_bin else "[yellow]OPTIONAL[/yellow]",
-        cf_bin or "brew install cloudflared (needed for zero-secret Kaggle SSH)",
+        _safe_cell(cf_bin) if cf_bin else "brew install cloudflared (needed for zero-secret Kaggle SSH)",
     )
 
     try:

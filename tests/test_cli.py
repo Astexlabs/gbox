@@ -811,7 +811,8 @@ def test_maybe_autoupdate_spawns_detached_worker(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(cli.subprocess, "Popen", popen)
     cli._maybe_autoupdate()
     popen.assert_called_once_with(
-        [cli.sys.executable, "-m", "gbox.cli", "_autoupdate"],
+        [cli.sys.executable, "-E", "-P", "-m", "gbox.cli", "_autoupdate"],
+        cwd="/",
         stdin=cli.subprocess.DEVNULL,
         stdout=cli.subprocess.DEVNULL,
         stderr=cli.subprocess.DEVNULL,
@@ -859,8 +860,9 @@ def test_autoupdate_worker_is_hidden_and_delegates(monkeypatch: pytest.MonkeyPat
     assert loader_started == ["9.9.9"]
 
 
-def _stub_update(monkeypatch: pytest.MonkeyPatch, latest: str | None, install=None) -> Mock:
-    monkeypatch.setattr(cli.updater, "fetch_latest_version", lambda: latest)
+def _stub_update(monkeypatch: pytest.MonkeyPatch, latest: str | None, install=None, ref: str | None = None) -> Mock:
+    found = None if latest is None else (latest, ref or f"v{latest}")
+    monkeypatch.setattr(cli.updater, "fetch_latest_ref", lambda: found)
     monkeypatch.setattr(cli.updater, "write_state", lambda *_args: None)
     mock_install = install if install is not None else Mock(
         return_value=subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
@@ -892,7 +894,7 @@ def test_update_installs_newer_version(monkeypatch: pytest.MonkeyPatch) -> None:
     result = runner.invoke(cli.app, ["update"])
     assert result.exit_code == 0, result.output
     assert "Updated gbox to 9.9.9" in result.stdout
-    install.assert_called_once_with()
+    install.assert_called_once_with(ref="v9.9.9")
 
 
 def test_update_check_failure(monkeypatch: pytest.MonkeyPatch) -> None:
