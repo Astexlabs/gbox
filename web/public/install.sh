@@ -135,18 +135,34 @@ if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/$MAIN_SCRIPT_NAME" ] && [ "${GBOX_B
   cp "$SCRIPT_DIR/$MAIN_SCRIPT_NAME" "$MAIN_PATH"
 else
   MAIN_URL="${GBOX_BASE_URL%/}/$MAIN_SCRIPT_NAME"
+  case "$GBOX_BASE_URL" in
+    https://*[[:space:]]*|https://*[[:cntrl:]]*|https://*@*|https://*\?*|https://*#*|https:///*|https://)
+      err "GBOX_BASE_URL must be a valid https:// base URL without credentials, query, fragment, or control characters."
+      exit 1
+      ;;
+    https://*) ;;
+    *)
+      err "GBOX_BASE_URL must use https://."
+      exit 1
+      ;;
+  esac
   printf '%s◆%s %sgbox%s %s·%s %s (%s) %s— fetching interactive setup...%s\n' \
     "$C_CYAN" "$C_RESET" "$C_BOLD" "$C_RESET" "$C_DIM" "$C_RESET" \
     "$OS_NAME" "$ARCH_NAME" "$C_DIM" "$C_RESET"
 
   if command -v curl >/dev/null 2>&1; then
-    if ! curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 1 -o "$MAIN_PATH" -- "$MAIN_URL"; then
-      err "Failed to download $MAIN_URL"
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 1 -o "$MAIN_PATH" -- "$MAIN_URL"; then
+      err "Failed to download main.sh from configured base URL."
       exit 1
     fi
   elif command -v wget >/dev/null 2>&1; then
-    if ! wget -qO "$MAIN_PATH" -- "$MAIN_URL"; then
-      err "Failed to download $MAIN_URL"
+    if wget --version 2>/dev/null | grep -qi 'GNU Wget'; then
+      if ! wget --secure-protocol=TLSv1_2 --max-redirect=0 -qO "$MAIN_PATH" -- "$MAIN_URL"; then
+        err "Failed to download main.sh from configured base URL."
+        exit 1
+      fi
+    else
+      err "curl is required for TLS-enforced downloads (BusyBox wget cannot enforce HTTPS-only redirects)."
       exit 1
     fi
   else

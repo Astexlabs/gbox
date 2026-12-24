@@ -18,7 +18,7 @@ def _extract_and_eval_cfg(script: str) -> dict:
 def test_colab_bootstrap_script_compiles_and_parses_cfg() -> None:
     script = build_colab_bootstrap_script(
         box_name="colab-t4-1234",
-        ssh_pubkey="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+        ssh_pubkey="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB user@host",
         setup_sshd_tunnel="cloudflared",
         install_rex=True,
         rex_channel="preview",
@@ -35,7 +35,7 @@ def test_colab_bootstrap_script_compiles_and_parses_cfg() -> None:
 def test_kaggle_bootstrap_script_compiles_and_parses_cfg() -> None:
     cf_script = build_kaggle_bootstrap_script(
         box_name="kag-t4-1234",
-        ssh_pubkey="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+        ssh_pubkey="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB user@host",
         transport="cloudflared",
         install_rex=True,
         idle_mins=30,
@@ -51,7 +51,7 @@ def test_kaggle_bootstrap_script_compiles_and_parses_cfg() -> None:
 
     ts_script = build_kaggle_bootstrap_script(
         box_name="kag-t4-5678",
-        ssh_pubkey="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest user@host",
+        ssh_pubkey="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB user@host",
         transport="tailscale",
         install_rex=True,
         tailscale_auth_key="tskey-auth-fake",

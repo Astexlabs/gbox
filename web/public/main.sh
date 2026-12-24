@@ -1235,7 +1235,7 @@ perform_action() {
 
   case "$act" in
     uv_install)
-      run_action_cmd "$act" "Installing uv..." bash -o pipefail -c 'curl -fsSL https://astral.sh/uv/install.sh | sh' || return 1
+      run_action_cmd "$act" "Installing uv..." bash -o pipefail -c 'curl -fsSL --proto "=https" --proto-redir "=https" --tlsv1.2 https://astral.sh/uv/install.sh | sh' || return 1
       HAS_UV=1; UV_VER="uv 0.11.23"
       ;;
     uv_path)
@@ -1278,8 +1278,12 @@ perform_action() {
         case "$ARCH_NAME" in arm64|aarch64) cf_arch="arm64" ;; esac
         run_action_cmd "$act" "Downloading cloudflared (linux-$cf_arch)..." bash -c '
           mkdir -p "$1" &&
-          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$2" -o "$1/cloudflared" &&
-          chmod 0755 "$1/cloudflared"
+          tmp=$(mktemp "$1/.cloudflared.XXXXXX") &&
+          trap '\''rm -f -- "$tmp"'\'' EXIT &&
+          curl -fsSL --proto "=https" --proto-redir "=https" --tlsv1.2 "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$2" -o "$tmp" &&
+          chmod 0755 "$tmp" &&
+          mv -f -- "$tmp" "$1/cloudflared" &&
+          trap - EXIT
         ' bash "$LOCAL_BIN" "$cf_arch" || return 1
       else
         action_error "Install cloudflared from developers.cloudflare.com"
@@ -1289,6 +1293,12 @@ perform_action() {
       ;;
     gbox_install)
       if [ -n "$GBOX_LOCAL_SRC" ]; then
+        case "$GBOX_LOCAL_SRC" in
+          -*)
+            action_error "GBOX_LOCAL_SRC must not start with '-'"
+            return 1
+            ;;
+        esac
         run_action_cmd "$act" "Installing gbox from $GBOX_LOCAL_SRC..." uv tool install --force --editable "$GBOX_LOCAL_SRC" || return 1
       else
         if [ "$DEMO" -eq 0 ] && ! command -v git >/dev/null 2>&1; then
@@ -1306,6 +1316,31 @@ perform_action() {
             return 1
           fi
         fi
+        case "$GBOX_REPO_URL" in
+          git+https://|https://|git+https://*[[:space:]]*|https://*[[:space:]]*|git+https://*[[:cntrl:]]*|https://*[[:cntrl:]]*|git+https://*\?*|https://*\?*|git+https://*#*|https://*#*)
+            action_error "GBOX_REPO_URL must be a valid git+https:// or https:// URL"
+            return 1
+            ;;
+          git+https://*://*|https://*://*)
+            action_error "GBOX_REPO_URL must be a valid git+https:// or https:// URL"
+            return 1
+            ;;
+          git+https://*|https://*)
+            _repo_inner="${GBOX_REPO_URL#git+}"
+            _repo_inner="${_repo_inner#https://}"
+            _repo_host="${_repo_inner%%/*}"
+            case "$_repo_host" in
+              ''|*@*)
+                action_error "GBOX_REPO_URL must not contain credentials or an empty host"
+                return 1
+                ;;
+            esac
+            ;;
+          *)
+            action_error "GBOX_REPO_URL must use git+https:// or https://"
+            return 1
+            ;;
+        esac
         run_action_cmd "$act" "Installing latest gbox..." uv tool install --force "$GBOX_REPO_URL" || return 1
       fi
       HAS_GBOX=1; GBOX_VER="gbox 0.1.0"
