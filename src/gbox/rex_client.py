@@ -41,6 +41,8 @@ def validate_rex_endpoint(endpoint: str, *, required_suffix: str | None = None) 
         raise ValueError(f"Unsupported Rex endpoint scheme: {endpoint!r}")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError(f"Rex endpoint must not include userinfo: {endpoint!r}")
+    if "?" in endpoint or "#" in endpoint:
+        raise ValueError(f"Rex endpoint must not include query or fragment: {endpoint!r}")
     if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
         raise ValueError(f"Rex endpoint must not include path, query, or fragment: {endpoint!r}")
     if not parsed.hostname or ".." in parsed.hostname:
@@ -152,7 +154,9 @@ def register_host(label: str, endpoints: list[str], *, icon: str | None = None) 
         return
     safe_label = validate_box_name(label)
     safe_endpoints = [validate_rex_endpoint(ep) for ep in endpoints]
-    if icon is not None and (not icon or icon.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 for ch in icon)):
+    if icon is not None and (
+        not icon or icon.lstrip().startswith("-") or any(ord(ch) < 32 or 127 <= ord(ch) <= 0x9F for ch in icon)
+    ):
         raise ValueError(f"Invalid Rex icon: {icon!r}")
     # Remove any stale entry with the same label first (ignore if absent).
     run_rex(["hosts", "remove", safe_label], check=False)

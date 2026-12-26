@@ -180,17 +180,17 @@ class BoxRecord:
             "name", "ssh_host", "colab_session", "kaggle_kernel_ref",
             "lightning_studio_id", "lightning_teamspace",
         ):
-            if getattr(rec, field_name).startswith("-"):
+            if getattr(rec, field_name).lstrip().startswith("-"):
                 raise ValueError(f"unsafe leading dash in {field_name}")
         if not isinstance(rec.rex_endpoints, list) or not all(
             isinstance(endpoint, str)
-            and not endpoint.startswith("-")
-            and not any(ord(ch) < 32 or ord(ch) == 127 for ch in endpoint)
+            and not endpoint.lstrip().startswith("-")
+            and not any(ord(ch) < 32 or 127 <= ord(ch) <= 0x9F for ch in endpoint)
             for endpoint in rec.rex_endpoints
         ):
             raise ValueError("rex_endpoints must be a list of safe strings")
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in rec.name) or any(
-            ord(ch) < 32 or ord(ch) == 127 for ch in rec.ssh_host
+        if any(ord(ch) < 32 or 127 <= ord(ch) <= 0x9F for ch in rec.name) or any(
+            ord(ch) < 32 or 127 <= ord(ch) <= 0x9F for ch in rec.ssh_host
         ):
             raise ValueError("name and ssh_host must not contain control characters")
         if type(rec.rex_enabled) is not bool or type(rec.idle_mins) is not int:
@@ -263,11 +263,15 @@ def _read_json_object(path: Path) -> tuple[dict[str, Any], bytes] | None:
 
 
 def load_config(config_file: Path = CONFIG_FILE) -> GboxConfig:
-    # Tighten permissions if regular file was left world/group-readable
+    # Tighten permissions safely via fd (no lstat->chmod symlink TOCTOU)
     try:
-        st = os.lstat(config_file)
-        if stat.S_ISREG(st.st_mode) and (st.st_mode & (stat.S_IRWXG | stat.S_IRWXO)):
-            os.chmod(config_file, 0o600)
+        fd = os.open(config_file, os.O_RDONLY | _O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode) and (st.st_mode & (stat.S_IRWXG | stat.S_IRWXO)):
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
     except OSError:
         pass
     cfg = GboxConfig()
@@ -310,13 +314,13 @@ def load_config(config_file: Path = CONFIG_FILE) -> GboxConfig:
 
 def _lock_path_for(path: Path) -> Path:
     target = path.resolve() if path.is_symlink() else path
-    return target.with_suffix(".lock")
+    return target.with_name(f"{target.name}.lock")
 
 
 def save_config(cfg: GboxConfig, config_file: Path = CONFIG_FILE) -> None:
-    validate_rex_channel(cfg.rex_channel)
+    cfg.rex_channel = validate_rex_channel(cfg.rex_channel)
     if cfg.lightning_teamspace:
-        validate_lightning_teamspace(cfg.lightning_teamspace)
+        cfg.lightning_teamspace = validate_lightning_teamspace(cfg.lightning_teamspace)
     if cfg.ssh_key:
         cfg.ssh_key = validate_ssh_key_setting(cfg.ssh_key)
     with _file_lock(_lock_path_for(config_file)):

@@ -77,7 +77,7 @@ def _identity_file_line(identity_file: Path) -> str:
 
 
 def _safe_proxy_arg(value: str, label: str) -> str:
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+    if _has_unsafe_ctrl(value):
         raise ValueError(f"Unsafe ProxyCommand {label}: {value!r}")
     return _escape_ssh_percent(shlex.quote(value))
 
@@ -191,8 +191,15 @@ def validate_hostname(hostname: str, *, required_suffix: str | None = None) -> s
     cleaned = stripped.removesuffix(".")
     if not cleaned or len(cleaned) > 253 or not HOSTNAME_RE.fullmatch(cleaned):
         raise ValueError(f"Invalid or unsafe hostname: {hostname!r}")
-    if required_suffix and not cleaned.lower().endswith(required_suffix.lower()):
-        raise ValueError(f"Hostname {cleaned!r} does not end with expected suffix {required_suffix!r}")
+    if required_suffix:
+        suffix_lower = required_suffix.lower().lstrip(".")
+        cleaned_lower = cleaned.lower()
+        if required_suffix.startswith("."):
+            ok = cleaned_lower.endswith("." + suffix_lower)
+        else:
+            ok = cleaned_lower == suffix_lower or cleaned_lower.endswith("." + suffix_lower)
+        if not ok:
+            raise ValueError(f"Hostname {cleaned!r} does not end with expected suffix {required_suffix!r}")
     return cleaned
 
 
@@ -228,10 +235,13 @@ def _ssh_config_lock(ssh_config_path: Path) -> Iterator[None]:
 
 
 def _atomic_write_ssh_config(ssh_config_path: Path, content: str) -> None:
-    """Atomically write SSH config, preserving symlinks and existing file permissions."""
-    target = ssh_config_path.resolve() if ssh_config_path.is_symlink() else ssh_config_path
+    """Atomically write SSH config, preserving existing file permissions."""
+    target = ssh_config_path
     target.parent.mkdir(parents=True, exist_ok=True)
-    mode = (target.stat().st_mode & 0o777) if target.exists() else 0o600
+    try:
+        mode = target.stat().st_mode & 0o777
+    except FileNotFoundError:
+        mode = 0o600
 
     tmp = target.with_name(f".{target.name}.gbox.tmp.{os.getpid()}.{secrets.token_hex(4)}")
     fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, mode)
@@ -328,7 +338,7 @@ def _known_hosts_line_matches(line: str, target_host: str) -> bool:
 def _clear_known_host_unlocked(hostname: str, known_hosts: Path, *, strict: bool = False) -> bool:
     if not hostname or not known_hosts.exists():
         return True
-    if hostname.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 for ch in hostname):
+    if hostname.lstrip().startswith("-") or _has_unsafe_ctrl(hostname):
         return False
     ssh_keygen = shutil.which("ssh-keygen")
     if not ssh_keygen:
@@ -355,9 +365,10 @@ def clear_known_host(hostname: str, known_hosts: Path = GBOX_KNOWN_HOSTS) -> Non
     """Remove any stale host key entry for `hostname` from gbox's dedicated known_hosts."""
     if not hostname:
         return
-    with _known_hosts_lock(known_hosts):
-        if known_hosts.exists():
-            _clear_known_host_unlocked(hostname, known_hosts)
+    target = known_hosts.resolve() if known_hosts.is_symlink() else known_hosts
+    with _known_hosts_lock(target):
+        if target.exists():
+            _clear_known_host_unlocked(hostname, target)
 
 
 def pin_known_host(
@@ -366,15 +377,16 @@ def pin_known_host(
     known_hosts: Path = GBOX_KNOWN_HOSTS,
 ) -> None:
     """Atomically replace any entry for `hostname` with a validated pinned host key placed first."""
-    safe_host = validate_hostname(hostname)
+    safe_host = validate_hostname(hostname).lower()
     safe_key = validate_ssh_host_key(host_key)
-    with _known_hosts_lock(known_hosts):
+    target = known_hosts.resolve() if known_hosts.is_symlink() else known_hosts
+    with _known_hosts_lock(target):
         has_hashed = False
-        if known_hosts.exists():
-            raw_existing = known_hosts.read_bytes().decode("utf-8", errors="replace")
+        if target.exists():
+            raw_existing = target.read_bytes().decode("utf-8", errors="replace")
             has_hashed = any(ln.lstrip().startswith("|1|") for ln in raw_existing.splitlines())
-        _clear_known_host_unlocked(safe_host, known_hosts, strict=has_hashed)
-        existing = known_hosts.read_bytes().decode("utf-8", errors="replace") if known_hosts.exists() else ""
+        _clear_known_host_unlocked(safe_host, target, strict=has_hashed)
+        existing = target.read_bytes().decode("utf-8", errors="replace") if target.exists() else ""
         kept: list[str] = []
         for line in existing.splitlines():
             if not line.strip():
@@ -384,7 +396,7 @@ def pin_known_host(
             kept.append(line)
         ordered = [f"{safe_host} {safe_key}", *kept]
         content = ("\n".join(ordered) + "\n").encode("utf-8")
-        _atomic_write(known_hosts, content, mode=0o600)
+        _atomic_write(target, content, mode=0o600)
 
 
 def format_colab_ssh_block(
@@ -533,11 +545,17 @@ def format_lightning_ssh_block(
     return "\n".join(lines) + "\n"
 
 
+_ANY_GBOX_BLOCK_RE = re.compile(
+    r"(?ms)^# BEGIN gbox:([^\r\n]+)\r?\n.*?^# END gbox:\1(?:\r?\n|\Z)",
+)
+
+
 def upsert_ssh_block(name: str, block: str, ssh_config_path: Path = SSH_CONFIG_PATH) -> None:
     """Insert or replace the managed SSH config block for `name` before the first Host/Match block."""
     safe_name = validate_box_name(name)
-    with _ssh_config_lock(ssh_config_path):
-        existing = ssh_config_path.read_text(encoding="utf-8") if ssh_config_path.exists() else ""
+    target = ssh_config_path.resolve() if ssh_config_path.is_symlink() else ssh_config_path
+    with _ssh_config_lock(target):
+        existing = target.read_text(encoding="utf-8") if target.exists() else ""
         cleaned = _block_pattern(safe_name).sub("", existing)
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
         block_clean = block.rstrip() + "\n"
@@ -547,22 +565,29 @@ def upsert_ssh_block(name: str, block: str, ssh_config_path: Path = SSH_CONFIG_P
             match = _FIRST_SCOPE_RE.search(cleaned)
             if match is None:
                 new_content = cleaned + "\n\n" + block_clean
-            elif match.start() == 0:
-                new_content = block_clean + "\n" + cleaned + "\n"
             else:
-                preamble = cleaned[: match.start()].rstrip()
-                rest = cleaned[match.start() :].lstrip("\n")
-                new_content = preamble + "\n\n" + block_clean + "\n" + rest + "\n"
-        _atomic_write_ssh_config(ssh_config_path, new_content)
+                insert_at = match.start()
+                for span in _ANY_GBOX_BLOCK_RE.finditer(cleaned):
+                    if span.start() <= insert_at < span.end():
+                        insert_at = span.start()
+                        break
+                if insert_at == 0:
+                    new_content = block_clean + "\n" + cleaned + "\n"
+                else:
+                    preamble = cleaned[:insert_at].rstrip()
+                    rest = cleaned[insert_at:].lstrip("\n")
+                    new_content = preamble + "\n\n" + block_clean + "\n" + rest + "\n"
+        _atomic_write_ssh_config(target, new_content)
 
 
 def remove_ssh_block(name: str, ssh_config_path: Path = SSH_CONFIG_PATH) -> bool:
     """Remove the managed SSH config block for `name`. Returns True if found and removed."""
     safe_name = validate_box_name(name)
-    if not ssh_config_path.exists():
+    target = ssh_config_path.resolve() if ssh_config_path.is_symlink() else ssh_config_path
+    if not target.exists():
         return False
-    with _ssh_config_lock(ssh_config_path):
-        existing = ssh_config_path.read_text(encoding="utf-8")
+    with _ssh_config_lock(target):
+        existing = target.read_text(encoding="utf-8")
         pattern = _block_pattern(safe_name)
         if not pattern.search(existing):
             return False
@@ -570,5 +595,5 @@ def remove_ssh_block(name: str, ssh_config_path: Path = SSH_CONFIG_PATH) -> bool
         updated = re.sub(r"\n{3,}", "\n\n", updated).strip()
         if updated:
             updated += "\n"
-        _atomic_write_ssh_config(ssh_config_path, updated)
+        _atomic_write_ssh_config(target, updated)
         return True

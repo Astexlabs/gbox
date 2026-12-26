@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
 import re
 import shutil
@@ -78,7 +79,7 @@ def probe_ssh(
     overall_timeout: float = 45.0,
 ) -> tuple[bool, str]:
     """Verify SSH connectivity to `host` within an overall deadline. Returns (ok, last_error)."""
-    if not host or host.startswith("-") or any(ord(ch) <= 32 or ord(ch) == 127 for ch in host):
+    if not host or host.lstrip().startswith("-") or any(ord(ch) <= 32 or 127 <= ord(ch) <= 0x9F for ch in host):
         return False, f"Unsafe host name: {host!r}"
 
     deadline = time.time() + overall_timeout
@@ -134,36 +135,38 @@ def poll_ntfy_rendezvous(
         raise ValueError(f"Invalid ntfy topic: {topic!r}")
     url = f"https://ntfy.sh/{topic}/json?poll=1&since=all"
     req = urllib.request.Request(url, headers={"User-Agent": "gbox/0.1"})
+    latest: dict[str, Any] | None = None
     try:
         with _NTFY_OPENER.open(req, timeout=timeout) as resp:
-            raw = resp.read(_MAX_NTFY_BYTES + 1)
-            if len(raw) > _MAX_NTFY_BYTES:
-                return None
-            body = raw.decode("utf-8", errors="ignore")
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return None
-
-    latest: dict[str, Any] | None = None
-    for line in body.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            outer = json.loads(line)
-        except (json.JSONDecodeError, ValueError, RecursionError):
-            continue
-        if not isinstance(outer, dict) or outer.get("event") != "message":
-            continue
-        msg = outer.get("message", "")
-        if not isinstance(msg, str):
-            continue
-        try:
-            payload = json.loads(msg)
-            if not isinstance(payload, dict):
-                continue
-            if hmac_secret is not None and not verify_hmac_payload(payload, hmac_secret):
-                continue
-            latest = payload
-        except (json.JSONDecodeError, ValueError, RecursionError):
-            continue
+            total = 0
+            while total < _MAX_NTFY_BYTES:
+                raw_line = resp.readline(_MAX_NTFY_BYTES - total + 1)
+                if not raw_line:
+                    break
+                total += len(raw_line)
+                if total > _MAX_NTFY_BYTES:
+                    break
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if not line:
+                    continue
+                try:
+                    outer = json.loads(line)
+                except (json.JSONDecodeError, ValueError, RecursionError):
+                    continue
+                if not isinstance(outer, dict) or outer.get("event") != "message":
+                    continue
+                msg = outer.get("message", "")
+                if not isinstance(msg, str):
+                    continue
+                try:
+                    payload = json.loads(msg)
+                    if not isinstance(payload, dict):
+                        continue
+                    if hmac_secret is not None and not verify_hmac_payload(payload, hmac_secret):
+                        continue
+                    latest = payload
+                except (json.JSONDecodeError, ValueError, RecursionError):
+                    continue
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError):
+        return latest
     return latest
