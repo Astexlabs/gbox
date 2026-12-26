@@ -516,3 +516,83 @@ def test_round4_regressions(tmp_path: Path) -> None:
         blob = struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + bad_y.to_bytes(32, "little")
         with pytest.raises(ValueError):
             validate_ssh_host_key("ssh-ed25519 " + base64.b64encode(blob).decode("ascii"))
+
+
+def test_round5_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import urllib.request
+
+    from gbox import cli, config, net, rex_client, updater
+    from gbox.providers import lightning
+
+    # ANSI stripping runs before secret redaction so embedded escapes cannot bypass redaction
+    assert "secretvalue" not in config.redact_secrets(
+        cli._ANSI_CTRL_RE.sub("", "tskey-auth-\x1b[31msecretvalue")
+    )
+
+    # _finite_num rejects bools, NaN, Inf, and non-numbers
+    assert cli._finite_num(True) is None
+    assert cli._finite_num(float("nan")) is None
+    assert cli._finite_num(float("inf")) is None
+    assert cli._finite_num(42) == 42.0
+    assert lightning._finite_num(False) is None
+    assert lightning._finite_num(float("-inf")) is None
+
+    # Leading-space dashes and C1 control chars rejected
+    with pytest.raises(ValueError):
+        config.BoxRecord.from_dict(
+            {"name": " -bad", "provider": "colab", "accelerator": "T4", "transport": "colab-ssh", "ssh_host": "ok"}
+        )
+    with pytest.raises(ValueError):
+        config.BoxRecord.from_dict(
+            {"name": "ok", "provider": "colab", "accelerator": "T4", "transport": "colab-ssh", "ssh_host": "bad\x85host"}
+        )
+    ok, _ = net.probe_ssh(" -oProxyCommand=id")
+    assert ok is False
+
+    # Bare query/fragment rejected in Rex endpoints; icon rejects leading-space dash
+    with pytest.raises(ValueError):
+        rex_client.validate_rex_endpoint("ssh://box1?")
+    with pytest.raises(ValueError):
+        rex_client.validate_rex_endpoint("ssh://box1#")
+    with pytest.raises(ValueError):
+        rex_client.register_host("box1", ["ssh://box1"], icon=" -bad")
+
+    # Hostname suffix checks respect label boundaries
+    assert validate_hostname("a.trycloudflare.com", required_suffix=".trycloudflare.com") == "a.trycloudflare.com"
+    with pytest.raises(ValueError):
+        validate_hostname("eviltrycloudflare.com", required_suffix="trycloudflare.com")
+    with pytest.raises(ValueError):
+        validate_hostname("trycloudflare.com", required_suffix=".trycloudflare.com")
+
+    # Inserting a second gbox SSH block does not split an existing gbox block
+    cfg_path = tmp_path / "ssh_config"
+    b1 = format_cloudflared_ssh_block(
+        name="box1",
+        tunnel_hostname="a.trycloudflare.com",
+        identity_file=Path("/Users/test/.ssh/id_ed25519"),
+        cloudflared_bin="/opt/homebrew/bin/cloudflared",
+    )
+    b2 = format_cloudflared_ssh_block(
+        name="box2",
+        tunnel_hostname="b.trycloudflare.com",
+        identity_file=Path("/Users/test/.ssh/id_ed25519"),
+        cloudflared_bin="/opt/homebrew/bin/cloudflared",
+    )
+    upsert_ssh_block("box1", b1, ssh_config_path=cfg_path)
+    upsert_ssh_block("box2", b2, ssh_config_path=cfg_path)
+    rendered = cfg_path.read_text(encoding="utf-8")
+    assert rendered.index("# BEGIN gbox:box2") < rendered.index("# END gbox:box2") < rendered.index("# BEGIN gbox:box1")
+
+    # Relative HTTPS redirect resolves cleanly; non-finite/bool last_check forces check
+    redir = updater._HttpsOnlyRedirect()
+    req = urllib.request.Request("https://example.com/a/b")
+    out = redir.redirect_request(req, None, 302, "Found", {}, "/c")
+    assert out is not None and out.full_url == "https://example.com/c"
+    monkeypatch.setattr(updater, "update_disabled", lambda: False)
+    state = tmp_path / "update.json"
+    state.write_text('{"last_check": true}', encoding="utf-8")
+    assert updater.should_check(now=1000.0, state_file=state) is True
+
+    # Lightning 403 matching uses word boundary
+    assert lightning._is_permission_denied("HTTP 403 Forbidden") is True
+    assert lightning._is_permission_denied("studio id 14032 not found") is False

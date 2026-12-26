@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -35,10 +36,11 @@ InstallRunner = Callable[[], "subprocess.CompletedProcess[str]"]
 
 class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        parsed = urllib.parse.urlsplit(newurl)
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        parsed = urllib.parse.urlsplit(resolved)
         if parsed.scheme != "https":
             raise urllib.error.URLError(f"Refusing non-HTTPS redirect to {parsed.scheme!r}.")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
 _HTTPS_OPENER = urllib.request.build_opener(_HttpsOnlyRedirect())
@@ -131,7 +133,7 @@ def should_check(now: float | None = None, state_file: Path = UPDATE_STATE_FILE)
     if update_disabled():
         return False
     last = read_state(state_file).get("last_check")
-    if not isinstance(last, (int, float)):
+    if isinstance(last, bool) or not isinstance(last, (int, float)) or not math.isfinite(last):
         return True
     return (time.time() if now is None else now) - float(last) >= CHECK_INTERVAL_SECONDS
 

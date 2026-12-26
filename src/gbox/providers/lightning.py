@@ -1063,10 +1063,17 @@ def _teamspace_owner_name(teamspace: str) -> str:
 
 def _is_permission_denied(message: str) -> bool:
     lower = message.lower()
-    return any(
+    return bool(re.search(r"\b403\b", lower)) or any(
         marker in lower
-        for marker in ("403", "unauthorized", "permission_denied", "permission denied")
+        for marker in ("unauthorized", "forbidden", "permission_denied", "permission denied")
     )
+
+
+def _finite_num(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
 
 
 def _select_lightning_org(teamspace: str = "") -> str:
@@ -1127,21 +1134,33 @@ def _query_lightning_activity(
                     "saved_cost": 0.0,
                 },
             )
-            for field in ("billed_time_seconds", "cost", "saved_cost"):
-                val = item.get(field)
-                if isinstance(val, (int, float)) and math.isfinite(val):
-                    entry[field] += float(val)
+            for field, camel in (
+                ("billed_time_seconds", "billedTimeSeconds"),
+                ("cost", "cost"),
+                ("saved_cost", "savedCost"),
+            ):
+                raw_val = item.get(field) if field in item else item.get(camel)
+                fval = _finite_num(raw_val)
+                if fval is None:
+                    continue
+                if field == "billed_time_seconds" and fval < 0:
+                    continue
+                updated = entry[field] + fval
+                if math.isfinite(updated):
+                    entry[field] = updated
     rows = sorted(
         grouped.values(),
         key=lambda row: (-row["cost"], -row["billed_time_seconds"], row["resource_name"]),
     )
-    total_cost = data.get("total_cost")
-    total_saved = data.get("total_saved_cost")
+    total_cost = _finite_num(data.get("total_cost") if "total_cost" in data else data.get("totalCost"))
+    total_saved = _finite_num(
+        data.get("total_saved_cost") if "total_saved_cost" in data else data.get("totalSavedCost")
+    )
     return {
         "org": org_name,
         "period_start": month_start,
-        "total_cost": float(total_cost) if isinstance(total_cost, (int, float)) and math.isfinite(total_cost) else None,
-        "total_saved_cost": float(total_saved) if isinstance(total_saved, (int, float)) and math.isfinite(total_saved) else None,
+        "total_cost": total_cost,
+        "total_saved_cost": total_saved,
         "has_more": bool(data.get("has_more")),
         "usage": rows,
     }

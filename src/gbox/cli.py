@@ -248,8 +248,8 @@ def _start_update_loader(latest: str) -> Callable[[bool, str | None], None]:
         tty = open("/dev/tty", "w", encoding="utf-8")
     except OSError:
         return lambda _ok, _ver: None
-    safe_latest = _ANSI_CTRL_RE.sub("", redact_secrets(str(latest)))
-    safe_repo = _ANSI_CTRL_RE.sub("", redact_secrets(str(updater.UPDATE_REPO_URL)))
+    safe_latest = redact_secrets(_ANSI_CTRL_RE.sub("", str(latest)))
+    safe_repo = redact_secrets(_ANSI_CTRL_RE.sub("", str(updater.UPDATE_REPO_URL)))
     stop = threading.Event()
     frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -1076,7 +1076,7 @@ def _stop_one(rec: BoxRecord) -> tuple[BoxRecord, bool, str]:
 
 
 def _print_error(message: object) -> None:
-    cleaned = _ANSI_MULTILINE_RE.sub("", redact_secrets(str(message)))
+    cleaned = redact_secrets(_ANSI_MULTILINE_RE.sub("", str(message)))
     err_console.print(f"[bold red]Error:[/bold red] {escape(cleaned)}")
 
 
@@ -1424,6 +1424,13 @@ def _query_kaggle_quota() -> tuple[list[dict[str, str]], str | None]:
     return rows, None
 
 
+def _finite_num(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
+
+
 def _query_lightning_usage() -> dict[str, object]:
     cfg = load_config()
     return query_lightning_usage(effective_lightning_teamspace(cfg))
@@ -1536,17 +1543,17 @@ def _render_usage(prov: str | None) -> None:
                 for row in usage_rows:
                     if not isinstance(row, dict):
                         continue
-                    secs = row.get("billed_time_seconds")
-                    if isinstance(secs, (int, float)) and secs >= 3600:
+                    secs = _finite_num(row.get("billed_time_seconds"))
+                    if secs is not None and secs >= 3600:
                         time_label = f"{int(secs) // 3600}h {(int(secs) % 3600) // 60}m"
-                    elif isinstance(secs, (int, float)) and secs >= 60:
+                    elif secs is not None and secs >= 60:
                         time_label = f"{int(secs) // 60}m {int(secs) % 60}s"
-                    elif isinstance(secs, (int, float)):
+                    elif secs is not None and secs >= 0:
                         time_label = f"{int(secs)}s"
                     else:
                         time_label = "-"
-                    cost = row.get("cost")
-                    saved = row.get("saved_cost")
+                    cost = _finite_num(row.get("cost"))
+                    saved = _finite_num(row.get("saved_cost"))
                     atable.add_row(
                         _safe_cell(row.get("resource_name") or "-"),
                         _safe_cell(row.get("resource_type") or "-"),
@@ -1556,8 +1563,8 @@ def _render_usage(prov: str | None) -> None:
                     )
             else:
                 atable.add_row("-", "-", "-", "-", "[dim]No activity this month[/dim]")
-            total_cost = activity.get("total_cost")
-            total_saved = activity.get("total_saved_cost")
+            total_cost = _finite_num(activity.get("total_cost"))
+            total_saved = _finite_num(activity.get("total_saved_cost"))
             atable.add_row(
                 "[bold]Total[/bold]",
                 "",
