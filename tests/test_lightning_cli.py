@@ -621,3 +621,171 @@ def test_lightning_usage_renders_empty_activity_fallback(monkeypatch: pytest.Mon
     assert result.exit_code == 0, result.output
     assert "No activity this month" in result.stdout
     assert "Total" in result.stdout
+
+
+def test_lightning_and_box_lifecycle_commands_in_help() -> None:
+    lit_help = runner.invoke(cli.app, ["lightning", "--help"])
+    assert lit_help.exit_code == 0, lit_help.output
+    for cmd in ("spawn", "clone", "sleep", "start", "switch", "attach", "gpus", "usage"):
+        assert cmd in lit_help.stdout
+    box_help = runner.invoke(cli.app, ["box", "--help"])
+    assert box_help.exit_code == 0, box_help.output
+    for cmd in ("ls", "clone", "sleep", "start", "switch", "ssh", "rex", "log", "prune", "rm"):
+        assert cmd in box_help.stdout
+
+
+def test_lightning_clone_cli_wires_args_and_saves_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    src = lightning_box("CPU")
+    cli.upsert_box(src)
+    cloned = config.BoxRecord(
+        name="worker-1",
+        provider="lightning",
+        accelerator="CPU_X_8",
+        transport="lightning",
+        ssh_host="worker-1",
+        rex_endpoints=["ssh://worker-1"],
+        lightning_studio_id="01kr99cloneid0000000000000",
+        lightning_teamspace="owner/teamspace",
+        cloned_from="test-box",
+    )
+    clone_mock = Mock(return_value=cloned)
+    monkeypatch.setattr(cli, "clone_lightning", clone_mock)
+    result = runner.invoke(
+        cli.app,
+        ["lightning", "clone", "test-box", "worker-1", "--vcpu", "8", "--idle-mins", "25"],
+        env={"COLUMNS": "250"},
+    )
+    assert result.exit_code == 0, result.output
+    kwargs = clone_mock.call_args.kwargs
+    assert kwargs["source_name"] == "test-box"
+    assert kwargs["dest_name"] == "worker-1"
+    assert kwargs["vcpu"] == "8"
+    assert kwargs["idle_mins"] == 25
+    assert kwargs["source_record"] == src
+    assert "worker-1" in cli.load_boxes()
+    assert "Cloned from" in result.stdout
+
+
+def test_box_clone_rejects_non_lightning_source() -> None:
+    colab_rec = config.BoxRecord(
+        name="colab-1",
+        provider="colab",
+        accelerator="T4",
+        transport="colab",
+        ssh_host="colab-1",
+    )
+    cli.upsert_box(colab_rec)
+    result = runner.invoke(cli.app, ["box", "clone", "colab-1", "colab-2"])
+    assert result.exit_code == 1
+    assert "Lightning AI" in result.output
+
+
+def test_box_sleep_and_start_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    rec = lightning_box("CPU")
+    cli.upsert_box(rec)
+    sleep_mock = Mock(return_value=(True, ""))
+    monkeypatch.setattr(cli, "sleep_lightning", sleep_mock)
+    res_sleep = runner.invoke(cli.app, ["box", "sleep", "test-box"], env={"COLUMNS": "250"})
+    assert res_sleep.exit_code == 0, res_sleep.output
+    assert "Slept 'test-box'" in res_sleep.stdout
+    assert "test-box" in cli.load_boxes()
+
+    woken = lightning_box("CPU_X_8")
+    start_mock = Mock(return_value=woken)
+    monkeypatch.setattr(cli, "start_lightning", start_mock)
+    res_start = runner.invoke(
+        cli.app,
+        ["box", "start", "test-box", "--vcpu", "8"],
+        env={"COLUMNS": "250"},
+    )
+    assert res_start.exit_code == 0, res_start.output
+    assert start_mock.call_args.kwargs["vcpu"] == "8"
+    assert cli.load_boxes()["test-box"].accelerator == "CPU_X_8"
+
+
+def test_lightning_switch_and_attach_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    rec = lightning_box("CPU")
+    cli.upsert_box(rec)
+    switched = lightning_box("CPU_X_16")
+    switch_mock = Mock(return_value=switched)
+    monkeypatch.setattr(cli, "switch_lightning_machine", switch_mock)
+    res_switch = runner.invoke(
+        cli.app,
+        ["lightning", "switch", "test-box", "--vcpu", "16"],
+        env={"COLUMNS": "250"},
+    )
+    assert res_switch.exit_code == 0, res_switch.output
+    assert cli.load_boxes()["test-box"].accelerator == "CPU_X_16"
+
+    attached = config.BoxRecord(
+        name="adopted-box",
+        provider="lightning",
+        accelerator="CPU",
+        transport="lightning",
+        ssh_host="adopted-box",
+        rex_endpoints=["ssh://adopted-box"],
+        lightning_studio_id="01adopted00000000000000000",
+        lightning_teamspace="owner/teamspace",
+    )
+    attach_mock = Mock(return_value=attached)
+    monkeypatch.setattr(cli, "attach_lightning", attach_mock)
+    res_attach = runner.invoke(
+        cli.app,
+        ["lightning", "attach", "adopted-box", "--no-start"],
+        env={"COLUMNS": "250"},
+    )
+    assert res_attach.exit_code == 0, res_attach.output
+    assert attach_mock.call_args.kwargs["start_if_stopped"] is False
+    assert "adopted-box" in cli.load_boxes()
+
+
+def test_prune_preserves_sleeping_lightning_studio(monkeypatch: pytest.MonkeyPatch) -> None:
+    rec = lightning_box("CPU")
+    cli.upsert_box(rec)
+    stop_mock = Mock(return_value=(True, ""))
+    probe_mock = Mock(return_value=(False, "unreachable"))
+    monkeypatch.setattr(
+        cli,
+        "get_lightning_studio_status",
+        Mock(return_value={"state": "sleeping", "raw_status": "Stopped", "machine": "CPU", "detail": ""}),
+    )
+    monkeypatch.setattr(cli, "stop_lightning", stop_mock)
+    monkeypatch.setattr(cli, "probe_ssh", probe_mock)
+
+    result = runner.invoke(cli.app, ["box", "prune", "--yes"], env={"COLUMNS": "250"})
+    assert result.exit_code == 0, result.output
+    assert "Sleeping:" in result.stdout
+    assert "Nothing to prune" in result.stdout
+    stop_mock.assert_not_called()
+    probe_mock.assert_not_called()
+    assert "test-box" in cli.load_boxes()
+
+
+def test_box_ls_check_shows_sleeping_lightning_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    rec = lightning_box("CPU")
+    cli.upsert_box(rec)
+    monkeypatch.setattr(cli, "check_hosts", Mock(return_value={"hosts": []}))
+    monkeypatch.setattr(
+        cli,
+        "get_lightning_studio_status",
+        Mock(return_value={"state": "sleeping", "raw_status": "Stopped", "machine": "CPU", "detail": ""}),
+    )
+    result = runner.invoke(cli.app, ["box", "ls", "--check"], env={"COLUMNS": "250"})
+    assert result.exit_code == 0, result.output
+    assert "sleeping" in result.stdout
+
+
+def test_doctor_lists_teamspace_choices_and_browser_ssh_key_note(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cli, "find_rex_binary", lambda: None)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: "/bin/lightning" if name == "lightning" else None)
+    monkeypatch.setattr(cli, "lightning_version", lambda: "lightning 2026.12.23")
+    monkeypatch.setattr(cli, "lightning_auth_status", lambda: (True, "User alice · Source login (keychain)"))
+    monkeypatch.setattr(cli, "list_lightning_teamspaces", lambda: ["org/ts1", "org/ts2"])
+    monkeypatch.setattr(cli, "lightning_ssh_key_ready", lambda *_a: True)
+    result = runner.invoke(cli.app, ["doctor"], env={"COLUMNS": "300"})
+    assert result.exit_code == 0, result.output
+    assert "org/ts1" in result.stdout
+    assert "org/ts2" in result.stdout
+    assert "lightning.ai/settings/keys" in result.stdout

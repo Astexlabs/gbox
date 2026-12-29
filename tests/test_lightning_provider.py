@@ -302,7 +302,8 @@ def test_run_lightning_adds_login_hint(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "lightning login" in str(caught.value)
 
 
-def test_run_lightning_missing_cli() -> None:
+def test_run_lightning_missing_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lp.shutil, "which", lambda _name: None)
     with pytest.raises(lp.LightningError, match="lightning.*CLI not found"):
         lp.require_lightning_binary()
 
@@ -1235,3 +1236,459 @@ def test_query_lightning_usage_skips_activity_on_non_403_error(
     assert result["activity"] is None
     assert "network timeout" in result["credits_error"]
     assert not any(args[:2] == ["organization", "get-activity"] for args in calls)
+
+
+def test_run_lightning_retry_recovers_from_transient_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts = {"count": 0}
+    sleeps: list[float] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        attempts["count"] += 1
+        if attempts["count"] < 3:
+            raise lp.LightningError("HTTP 503 Service Unavailable")
+        return _proc('{"ok": true}')
+
+    monkeypatch.setattr(lp, "_run_lightning", fake_run)
+    monkeypatch.setattr(lp.time, "sleep", sleeps.append)
+    proc = lp._run_lightning_retry(["studio", "list", "-o", "json"])
+    assert proc.stdout == '{"ok": true}'
+    assert attempts["count"] == 3
+    assert len(sleeps) == 2
+
+
+def test_run_lightning_retry_does_not_retry_permanent_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts = {"count": 0}
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        attempts["count"] += 1
+        raise lp.LightningError("HTTP 403 Forbidden")
+
+    monkeypatch.setattr(lp, "_run_lightning", fake_run)
+    with pytest.raises(lp.LightningError, match="403"):
+        lp._run_lightning_retry(["studio", "list", "-o", "json"])
+    assert attempts["count"] == 1
+
+
+def test_get_lightning_studio_status_states(monkeypatch: pytest.MonkeyPatch) -> None:
+    rec = BoxRecord(
+        name="vcpu-dev",
+        provider="lightning",
+        accelerator="CPU",
+        transport="lightning",
+        ssh_host="vcpu-dev",
+        lightning_studio_id="01kr17az4bhtfcvpq0k1n0y93b",
+        lightning_teamspace="owner/ts",
+    )
+    monkeypatch.setattr(lp.shutil, "which", lambda _name: "/usr/local/bin/lightning")
+
+    monkeypatch.setattr(
+        lp,
+        "get_lightning_studio_by_id",
+        lambda _sid, _ts="": {"id": rec.lightning_studio_id, "name": "vcpu-dev", "status": "Stopped", "machine": "CPU_X_8"},
+    )
+    st = lp.get_lightning_studio_status(rec)
+    assert st["state"] == "sleeping"
+    assert st["machine"] == "CPU_X_8"
+
+    monkeypatch.setattr(lp, "get_lightning_studio_by_id", lambda _sid, _ts="": None)
+    assert lp.get_lightning_studio_status(rec)["state"] == "missing"
+
+    monkeypatch.setattr(
+        lp,
+        "get_lightning_studio_by_id",
+        lambda _sid, _ts="": {"id": rec.lightning_studio_id, "name": "other-box", "status": "Running"},
+    )
+    assert lp.get_lightning_studio_status(rec)["state"] == "mismatch"
+
+
+def test_sleep_lightning_stops_without_deleting(monkeypatch: pytest.MonkeyPatch) -> None:
+    rec = BoxRecord(
+        name="vcpu-dev",
+        provider="lightning",
+        accelerator="CPU",
+        transport="lightning",
+        ssh_host="vcpu-dev",
+        lightning_studio_id="01kr17az4bhtfcvpq0k1n0y93b",
+        lightning_teamspace="owner/ts",
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        if args[:2] == ["studio", "from-id"]:
+            return _proc(json.dumps({"id": rec.lightning_studio_id, "name": "vcpu-dev", "status": "Running"}))
+        if args[:2] == ["studio", "stop"]:
+            return _proc("")
+        raise AssertionError(args)
+
+    monkeypatch.setattr(lp.shutil, "which", lambda _name: "/usr/local/bin/lightning")
+    monkeypatch.setattr(lp, "_run_lightning", fake_run)
+    ok, detail = lp.sleep_lightning(rec)
+    assert ok is True
+    assert detail == ""
+    assert any(c[:2] == ["studio", "stop"] for c in calls)
+    assert not any(c[:2] == ["studio", "delete"] for c in calls)
+
+
+def test_sleep_lightning_short_circuits_when_already_sleeping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rec = BoxRecord(
+        name="vcpu-dev",
+        provider="lightning",
+        accelerator="CPU",
+        transport="lightning",
+        ssh_host="vcpu-dev",
+        lightning_studio_id="01kr17az4bhtfcvpq0k1n0y93b",
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return _proc(json.dumps({"id": rec.lightning_studio_id, "name": "vcpu-dev", "status": "Stopped"}))
+
+    monkeypatch.setattr(lp.shutil, "which", lambda _name: "/usr/local/bin/lightning")
+    monkeypatch.setattr(lp, "_run_lightning", fake_run)
+    ok, detail = lp.sleep_lightning(rec)
+    assert ok is True
+    assert detail == ""
+    assert not any(c[:2] == ["studio", "stop"] for c in calls)
+
+
+def test_start_lightning_wakes_and_restores_rex(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rec = BoxRecord(
+        name="vcpu-dev",
+        provider="lightning",
+        accelerator="CPU",
+        transport="lightning",
+        ssh_host="vcpu-dev",
+        rex_enabled=True,
+        rex_endpoints=["ssh://vcpu-dev"],
+        created_at="2026-01-01T00:00:00+00:00",
+        lightning_studio_id="01kr17az4bhtfcvpq0k1n0y93b",
+        lightning_teamspace="owner/ts",
+        cloned_from="golden-vcpu",
+        idle_mins=30,
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        if args[:2] == ["studio", "from-id"]:
+            return _proc(json.dumps({"id": rec.lightning_studio_id, "name": "vcpu-dev", "status": "Stopped"}))
+        if args[:2] == ["studio", "start"]:
+            return _proc("")
+        if args[:2] == ["studio", "get"]:
+            return _proc(json.dumps({"id": rec.lightning_studio_id, "name": "vcpu-dev", "status": "Running", "machine": "CPU_X_8"}))
+        if args[:2] == ["studio", "run"]:
+            return _proc("GBOX_READY_REX=ssh\nGBOX_READY_ALL=1\n")
+        raise AssertionError(args)
+
+    key = tmp_path / "lightning_ed25519"
+    monkeypatch.setattr(lp, "require_lightning_binary", lambda: "/usr/local/bin/lightning")
+    monkeypatch.setattr(lp, "_run_lightning", fake_run)
+    monkeypatch.setattr(lp, "ensure_lightning_ssh_key", lambda: (key, "ssh-ed25519 AAAA test@host"))
+    monkeypatch.setattr(lp, "register_lightning_ssh_key", lambda _pub: None)
+    monkeypatch.setattr(lp, "upsert_ssh_block", lambda _name, _block: None)
+    monkeypatch.setattr(lp, "probe_ssh", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(lp, "find_rex_binary", lambda: "/usr/local/bin/rex")
+    monkeypatch.setattr(lp, "register_host", lambda *_a, **_kw: None)
+
+    updated = lp.start_lightning(rec, GboxConfig(), vcpu="8")
+    assert updated.accelerator == "CPU_X_8"
+    assert updated.created_at == rec.created_at
+    assert updated.cloned_from == "golden-vcpu"
+    assert updated.idle_mins == 30
+    assert updated.rex_enabled is True
+    assert ["studio", "start", "vcpu-dev", "--machine", "CPU_X_8"] in calls
+    assert any(c[:2] == ["studio", "run"] for c in calls)
+
+
+def test_clone_lightning_duplicates_and_tracks_lineage(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[list[str]] = []
+    source_rec = BoxRecord(
+        name="golden-vcpu",
+        provider="lightning",
+        accelerator="CPU",
+        transport="lightning",
+        ssh_host="golden-vcpu",
+        lightning_studio_id="01kr17az4bhtfcvpq0k1n0y93b",
+        lightning_teamspace="owner/ts",
+    )
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        if args[:2] == ["studio", "from-id"]:
+            return _proc(json.dumps({"id": source_rec.lightning_studio_id, "name": "golden-vcpu", "status": "Running", "machine": "CPU"}))
+        if args[:2] == ["studio", "list"]:
+            return _proc(json.dumps({"golden-vcpu": {"id": source_rec.lightning_studio_id}}))
+        if args[:2] == ["studio", "duplicate"]:
+            return _proc(json.dumps({"id": "01kr99cloneid0000000000000", "name": "worker-1", "status": "Running", "machine": "CPU_X_8"}))
+        if args[:2] == ["studio", "set-auto-sleep-time"]:
+            return _proc("")
+        if args[:2] == ["studio", "set-auto-sleep"]:
+            return _proc("")
+        if args[:2] == ["studio", "run"]:
+            return _proc("GBOX_READY_REX=ssh\nGBOX_READY_ALL=1\n")
+        raise AssertionError(args)
+
+    key = tmp_path / "lightning_ed25519"
+    monkeypatch.setattr(lp, "require_lightning_binary", lambda: "/usr/local/bin/lightning")
+    monkeypatch.setattr(lp, "_run_lightning", fake_run)
+    monkeypatch.setattr(lp, "ensure_lightning_ssh_key", lambda: (key, "ssh-ed25519 AAAA test@host"))
+    monkeypatch.setattr(lp, "register_lightning_ssh_key", lambda _pub: None)
+    monkeypatch.setattr(lp, "upsert_ssh_block", lambda _name, _block: None)
+    monkeypatch.setattr(lp, "probe_ssh", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(lp, "find_rex_binary", lambda: "/usr/local/bin/rex")
+    monkeypatch.setattr(lp, "register_host", lambda *_a, **_kw: None)
+
+    cloned = lp.clone_lightning(
+        source_name="golden-vcpu",
+        dest_name="worker-1",
+        cfg=GboxConfig(),
+        source_record=source_rec,
+        vcpu="8",
+        idle_mins=20,
+    )
+    assert cloned.name == "worker-1"
+    assert cloned.cloned_from == "golden-vcpu"
+    assert cloned.accelerator == "CPU_X_8"
+    assert cloned.lightning_studio_id == "01kr99cloneid0000000000000"
+    assert cloned.idle_mins == 20
+    assert cloned.rex_enabled is True
+    assert [
+        "studio",
+        "duplicate",
+        "golden-vcpu",
+        "--name",
+        "worker-1",
+        "--machine",
+        "CPU_X_8",
+        "-o",
+        "json",
+    ] in calls
+
+
+def test_clone_lightning_rolls_back_only_clone_on_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[list[str]] = []
+    removed_ssh: list[str] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        if args[:2] == ["studio", "get"]:
+            return _proc(json.dumps({"id": "01sourceid0000000000000000", "name": "golden", "status": "Running", "machine": "CPU"}))
+        if args[:2] == ["studio", "list"]:
+            return _proc("{}")
+        if args[:2] == ["studio", "duplicate"]:
+            return _proc(json.dumps({"id": "01cloneid00000000000000000", "name": "clone-fail", "status": "Running", "machine": "CPU"}))
+        if args[:2] == ["studio", "delete"]:
+            return _proc("")
+        raise AssertionError(args)
+
+    key = tmp_path / "lightning_ed25519"
+    monkeypatch.setattr(lp, "require_lightning_binary", lambda: "/usr/local/bin/lightning")
+    monkeypatch.setattr(lp, "_run_lightning", fake_run)
+    monkeypatch.setattr(lp, "ensure_lightning_ssh_key", lambda: (key, "ssh-ed25519 AAAA test@host"))
+    monkeypatch.setattr(lp, "register_lightning_ssh_key", lambda _pub: None)
+    monkeypatch.setattr(lp, "upsert_ssh_block", lambda _name, _block: None)
+    monkeypatch.setattr(lp, "remove_ssh_block", removed_ssh.append)
+    monkeypatch.setattr(lp, "probe_ssh", lambda *_a, **_kw: (False, "connection refused"))
+
+    with pytest.raises(lp.LightningError, match="did not become reachable"):
+        lp.clone_lightning(
+            source_name="golden",
+            dest_name="clone-fail",
+            cfg=GboxConfig(lightning_teamspace="owner/teamspace"),
+        )
+
+    assert ["studio", "delete", "clone-fail", "-y"] in calls
+    assert not any(c[:2] == ["studio", "delete"] and c[2] == "golden" for c in calls)
+    assert removed_ssh == ["clone-fail"]
+
+
+def test_switch_lightning_machine_updates_accelerator(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rec = BoxRecord(
+        name="vcpu-dev",
+        provider="lightning",
+        accelerator="CPU",
+        transport="lightning",
+        ssh_host="vcpu-dev",
+        rex_enabled=True,
+        rex_endpoints=["ssh://vcpu-dev"],
+        lightning_studio_id="01kr17az4bhtfcvpq0k1n0y93b",
+        lightning_teamspace="owner/ts",
+    )
+    calls: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        if args[:2] == ["studio", "from-id"]:
+            return _proc(json.dumps({"id": rec.lightning_studio_id, "name": "vcpu-dev", "status": "Running"}))
+        if args[:2] == ["studio", "switch-machine"]:
+            return _proc("")
+        if args[:2] == ["studio", "get"]:
+            return _proc(json.dumps({"id": rec.lightning_studio_id, "name": "vcpu-dev", "status": "Running", "machine": "CPU_X_16"}))
+        if args[:2] == ["studio", "run"]:
+            return _proc("GBOX_READY_REX=ssh\nGBOX_READY_ALL=1\n")
+        raise AssertionError(args)
+
+    key = tmp_path / "lightning_ed25519"
+    monkeypatch.setattr(lp, "require_lightning_binary", lambda: "/usr/local/bin/lightning")
+    monkeypatch.setattr(lp, "_run_lightning", fake_run)
+    monkeypatch.setattr(lp, "ensure_lightning_ssh_key", lambda: (key, "ssh-ed25519 AAAA test@host"))
+    monkeypatch.setattr(lp, "register_lightning_ssh_key", lambda _pub: None)
+    monkeypatch.setattr(lp, "upsert_ssh_block", lambda _name, _block: None)
+    monkeypatch.setattr(lp, "probe_ssh", lambda *_a, **_kw: (True, ""))
+    monkeypatch.setattr(lp, "find_rex_binary", lambda: "/usr/local/bin/rex")
+    monkeypatch.setattr(lp, "register_host", lambda *_a, **_kw: None)
+
+    updated = lp.switch_lightning_machine(rec, GboxConfig(), vcpu="16", interruptible=True)
+    assert updated.accelerator == "CPU_X_16"
+    assert ["studio", "switch-machine", "vcpu-dev", "CPU_X_16", "--interruptible"] in calls
+
+
+def test_attach_lightning_never_deletes_remote_studio_on_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[list[str]] = []
+    removed_ssh: list[str] = []
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        if args[:2] == ["studio", "get"]:
+            return _proc(json.dumps({"id": "01existing0000000000000000", "name": "existing-box", "status": "Running", "machine": "CPU"}))
+        raise AssertionError(args)
+
+    key = tmp_path / "lightning_ed25519"
+    monkeypatch.setattr(lp, "require_lightning_binary", lambda: "/usr/local/bin/lightning")
+    monkeypatch.setattr(lp, "_run_lightning", fake_run)
+    monkeypatch.setattr(lp, "ensure_lightning_ssh_key", lambda: (key, "ssh-ed25519 AAAA test@host"))
+    monkeypatch.setattr(lp, "register_lightning_ssh_key", lambda _pub: None)
+    monkeypatch.setattr(lp, "upsert_ssh_block", lambda _name, _block: None)
+    monkeypatch.setattr(lp, "remove_ssh_block", removed_ssh.append)
+    monkeypatch.setattr(lp, "probe_ssh", lambda *_a, **_kw: (False, "ssh failed"))
+
+    with pytest.raises(lp.LightningError, match="did not become reachable"):
+        lp.attach_lightning(
+            name="existing-box",
+            cfg=GboxConfig(lightning_teamspace="owner/teamspace"),
+        )
+
+    assert not any(c[:2] == ["studio", "delete"] for c in calls)
+    assert removed_ssh == ["existing-box"]
+
+
+def test_spawn_lightning_browser_login_keeps_studio_when_ssh_key_unregistered(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg, calls, captured = _stub_spawn(
+        monkeypatch,
+        tmp_path,
+        probe_ok=False,
+        register_raises=lp.LightningError(
+            "Could not register Lightning SSH key: this credential can't call "
+            "SSHPublicKeyService/CreateSSHPublicKey, which declares no authorization rule"
+        ),
+    )
+    monkeypatch.setattr(
+        lp,
+        "probe_ssh",
+        lambda name, **kwargs: (False, "s_123@ssh.lightning.ai: Permission denied (publickey)."),
+    )
+    statuses: list[str] = []
+    record = lp.spawn_lightning(
+        name="litbox",
+        cfg=cfg,
+        vcpu="4",
+        install_rex=False,
+        on_status=statuses.append,
+    )
+    assert record.transport == "lightning-cli"
+    assert record.rex_enabled is False
+    assert not any(args[:2] == ["studio", "delete"] for args in calls)
+    assert any("lightning.ai/settings/keys" in s for s in statuses)
+
+
+def test_spawn_lightning_vcpu_2_insufficient_balance_suggests_4_vcpu(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg, _calls, _captured = _stub_spawn(
+        monkeypatch,
+        tmp_path,
+        start_raises=lp.LightningError("lightning studio start failed (exit 1): insufficient balance"),
+    )
+    with pytest.raises(lp.LightningError) as caught:
+        lp.spawn_lightning(name="litbox", cfg=cfg, vcpu="2", install_rex=False)
+    msg = str(caught.value)
+    assert "2 vCPU" in msg
+    assert "--vcpu 4" in msg
+
+
+def test_resolve_lightning_teamspace_auto_picks_single_and_lists_multiple(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LIGHTNING_TEAMSPACE", raising=False)
+    monkeypatch.setattr(lp, "_has_lightning_cli_teamspace_config", lambda: False)
+    monkeypatch.setattr(lp, "list_lightning_teamspaces", lambda: ["astexlabs-org/gbox"])
+    assert lp.resolve_lightning_teamspace(GboxConfig()) == "astexlabs-org/gbox"
+
+    monkeypatch.setattr(
+        lp,
+        "list_lightning_teamspaces",
+        lambda: ["astexlabs-org/ableez", "astexlabs-org/gbox"],
+    )
+    with pytest.raises(lp.LightningError) as caught:
+        lp.resolve_lightning_teamspace(GboxConfig())
+    msg = str(caught.value)
+    assert "astexlabs-org/ableez" in msg
+    assert "astexlabs-org/gbox" in msg
+    assert "gbox config set lightning_teamspace" in msg
+
+
+def test_resolved_lightning_ssh_key_uses_config_and_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    custom = tmp_path / "lightning_gbox_ed25519"
+    cfg = GboxConfig(lightning_ssh_key=str(custom))
+    monkeypatch.delenv("GBOX_LIGHTNING_SSH_KEY", raising=False)
+    assert lp.resolved_lightning_ssh_key(cfg) == custom
+
+    env_path = tmp_path / "env_key_ed25519"
+    monkeypatch.setenv("GBOX_LIGHTNING_SSH_KEY", str(env_path))
+    assert lp.resolved_lightning_ssh_key(cfg) == env_path
+
+
+def test_lightning_rex_bootstrap_falls_back_to_ssh_when_studio_run_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg, _calls, captured = _stub_spawn(monkeypatch, tmp_path)
+    orig_run = lp._run_lightning
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["studio", "run"]:
+            raise lp.LightningError("status 403: Studio command access refused")
+        return orig_run(args, **kwargs)
+
+    ssh_calls: list[list[str]] = []
+
+    def fake_subprocess_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        ssh_calls.append(args)
+        return _proc("GBOX_READY_REX=ssh\nGBOX_READY_ALL=1\n")
+
+    monkeypatch.setattr(lp, "_run_lightning", fake_run)
+    monkeypatch.setattr(lp.subprocess, "run", fake_subprocess_run)
+    record = lp.spawn_lightning(name="litbox", cfg=cfg, vcpu="4", install_rex=True)
+    assert record.rex_enabled is True
+    assert any(cmd[0] == "ssh" and "python3" in cmd for cmd in ssh_calls)
