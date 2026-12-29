@@ -103,6 +103,7 @@ class GboxConfig:
     default_kaggle_idle_mins: int = 30
     default_lightning_machine: str = "CPU"
     lightning_teamspace: str = ""
+    lightning_ssh_key: str = ""
     default_transport: str = "auto"  # auto | tailscale | cloudflared | colab | lightning
 
     def resolved_ssh_key(self) -> Path:
@@ -151,6 +152,7 @@ class BoxRecord:
     rex_tailscale_url: str = ""
     lightning_studio_id: str = ""
     lightning_teamspace: str = ""
+    cloned_from: str = ""
     idle_mins: int = 0
     max_hours: float = 0.0
 
@@ -169,7 +171,7 @@ class BoxRecord:
         for field_name in (
             "name", "provider", "accelerator", "transport", "ssh_host", "created_at",
             "colab_session", "kaggle_kernel_ref", "tunnel_hostname", "tailscale_hostname",
-            "rex_tailscale_url", "lightning_studio_id", "lightning_teamspace",
+            "rex_tailscale_url", "lightning_studio_id", "lightning_teamspace", "cloned_from",
         ):
             value = getattr(rec, field_name)
             if not isinstance(value, str) or "\x00" in value:
@@ -178,10 +180,12 @@ class BoxRecord:
             raise ValueError("name and ssh_host must be nonempty")
         for field_name in (
             "name", "ssh_host", "colab_session", "kaggle_kernel_ref",
-            "lightning_studio_id", "lightning_teamspace",
+            "lightning_studio_id", "lightning_teamspace", "cloned_from",
         ):
             if getattr(rec, field_name).lstrip().startswith("-"):
                 raise ValueError(f"unsafe leading dash in {field_name}")
+        if any(ord(ch) < 32 or 127 <= ord(ch) <= 0x9F for ch in rec.cloned_from):
+            raise ValueError("cloned_from must not contain control characters")
         if not isinstance(rec.rex_endpoints, list) or not all(
             isinstance(endpoint, str)
             and not endpoint.lstrip().startswith("-")
@@ -293,7 +297,7 @@ def load_config(config_file: Path = CONFIG_FILE) -> GboxConfig:
             except ValueError:
                 invalid.append(key)
                 continue
-        if key == "ssh_key" and value:
+        if key in {"ssh_key", "lightning_ssh_key"} and value:
             try:
                 value = validate_ssh_key_setting(value)
             except ValueError:
@@ -323,6 +327,8 @@ def save_config(cfg: GboxConfig, config_file: Path = CONFIG_FILE) -> None:
         cfg.lightning_teamspace = validate_lightning_teamspace(cfg.lightning_teamspace)
     if cfg.ssh_key:
         cfg.ssh_key = validate_ssh_key_setting(cfg.ssh_key)
+    if cfg.lightning_ssh_key:
+        cfg.lightning_ssh_key = validate_ssh_key_setting(cfg.lightning_ssh_key)
     with _file_lock(_lock_path_for(config_file)):
         _atomic_write_json(config_file, asdict(cfg), mode=0o600)
 

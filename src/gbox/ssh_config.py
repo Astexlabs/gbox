@@ -425,6 +425,8 @@ def format_colab_ssh_block(
         "  StrictHostKeyChecking accept-new",
         _quoted_ssh_path_line("UserKnownHostsFile", known_hosts),
         "  LogLevel ERROR",
+        "  ConnectTimeout 15",
+        "  TCPKeepAlive yes",
         "  ServerAliveInterval 30",
         "  ServerAliveCountMax 6",
         "  Compression yes",
@@ -463,6 +465,8 @@ def format_cloudflared_ssh_block(
         lines.append("  UpdateHostKeys no")
     lines.extend([
         "  LogLevel ERROR",
+        "  ConnectTimeout 15",
+        "  TCPKeepAlive yes",
         "  ServerAliveInterval 30",
         "  ServerAliveCountMax 6",
         "  Compression yes",
@@ -507,6 +511,8 @@ def format_tailscale_ssh_block(
     lines.extend(
         [
             "  LogLevel ERROR",
+            "  ConnectTimeout 15",
+            "  TCPKeepAlive yes",
             "  ServerAliveInterval 30",
             "  ServerAliveCountMax 6",
             "  Compression yes",
@@ -537,6 +543,8 @@ def format_lightning_ssh_block(
         "  StrictHostKeyChecking accept-new",
         _quoted_ssh_path_line("UserKnownHostsFile", known_hosts),
         "  LogLevel ERROR",
+        "  ConnectTimeout 15",
+        "  TCPKeepAlive yes",
         "  ServerAliveInterval 30",
         "  ServerAliveCountMax 6",
         "  Compression yes",

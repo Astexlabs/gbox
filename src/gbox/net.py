@@ -77,6 +77,7 @@ def probe_ssh(
     retries: int = 5,
     delay: float = 2.0,
     overall_timeout: float = 45.0,
+    fail_fast_on_auth: bool = False,
 ) -> tuple[bool, str]:
     """Verify SSH connectivity to `host` within an overall deadline. Returns (ok, last_error)."""
     if not host or host.lstrip().startswith("-") or any(ord(ch) <= 32 or 127 <= ord(ch) <= 0x9F for ch in host):
@@ -99,6 +100,8 @@ def probe_ssh(
             if proc.returncode == 0:
                 return True, ""
             last_err = (proc.stderr or proc.stdout or "").strip()
+            if fail_fast_on_auth and "permission denied (publickey)" in last_err.lower():
+                return False, last_err
         except (OSError, subprocess.SubprocessError) as exc:
             last_err = str(exc)
         if attempt + 1 < retries and time.time() < deadline:
