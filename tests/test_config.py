@@ -134,3 +134,22 @@ def test_registry_skips_and_warns_on_invalid_records(
         assert f"skipping invalid box record {name!r}" in warning
     backup, = tmp_path.glob("boxes.corrupt.*")
     assert json.loads(backup.read_bytes()) == raw
+
+
+def test_box_record_cloned_from_validation_and_roundtrip() -> None:
+    rec = BoxRecord(
+        name="worker-1",
+        provider="lightning",
+        accelerator="CPU_X_8",
+        transport="lightning",
+        ssh_host="worker-1",
+        lightning_studio_id="01kr17az4bhtfcvpq0k1n0y93b",
+        cloned_from="golden-vcpu",
+    )
+    restored = BoxRecord.from_dict(rec.to_dict())
+    assert restored == rec
+    assert restored.cloned_from == "golden-vcpu"
+
+    for bad in ("-flag", " --flag", "bad\x00name", "bad\x85name", "bad\nname"):
+        with pytest.raises(ValueError):
+            BoxRecord.from_dict({**rec.to_dict(), "cloned_from": bad})

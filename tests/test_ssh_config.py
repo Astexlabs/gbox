@@ -63,3 +63,21 @@ def test_tailscale_ssh_block_format() -> None:
     assert "Host kag-1" in block
     assert "HostName kag-1.taildc7bbd.ts.net" in block
     assert "ProxyCommand" not in block
+    assert "ConnectTimeout 15" in block
+    assert "TCPKeepAlive yes" in block
+
+
+def test_all_ssh_blocks_include_keepalive_and_connect_timeout() -> None:
+    from gbox.ssh_config import format_lightning_ssh_block
+
+    blocks = [
+        format_colab_ssh_block("b1", "b1", Path("/Users/test/.ssh/id_ed25519"), "/bin/colab"),
+        format_cloudflared_ssh_block("b2", "a.trycloudflare.com", Path("/Users/test/.ssh/id_ed25519"), "/bin/cf"),
+        format_tailscale_ssh_block("b3", "b3.tail.ts.net", Path("/Users/test/.ssh/id_ed25519")),
+        format_lightning_ssh_block("b4", "01kr17az4bhtfcvpq0k1n0y93b", Path("/Users/test/.ssh/lightning_ed25519")),
+    ]
+    for block in blocks:
+        assert "ConnectTimeout 15" in block
+        assert "TCPKeepAlive yes" in block
+        assert "ServerAliveInterval 30" in block
+        assert "ServerAliveCountMax 6" in block
