@@ -41,6 +41,13 @@ from gbox.config import (
     validate_rex_channel,
     validate_ssh_key_setting,
 )
+from gbox.exit_node import (
+    EXIT_NODE_APPROVAL_URL,
+    ExitNodeError,
+    clear_local_exit_node,
+    enable_exit_node,
+    get_exit_node_status,
+)
 from gbox.net import probe_ssh
 from gbox.providers.colab import (
     COLAB_GPUS,
@@ -69,17 +76,26 @@ from gbox.providers.lightning import (
     LIGHTNING_VCPU_ALIAS_MACHINES,
     LIGHTNING_VCPU_COUNTS,
     LIGHTNING_VCPU_OPTIONS,
-    cleanup_lightning_local,
-    effective_lightning_teamspace,
     LightningError,
+    attach_lightning,
+    cleanup_lightning_local,
+    clone_lightning,
+    effective_lightning_teamspace,
     fetch_lightning_logs,
+    get_lightning_studio_status,
+    lightning_auth_is_browser_login,
     lightning_auth_status,
     lightning_ssh_key_ready,
     lightning_version,
+    list_lightning_teamspaces,
     query_lightning_usage,
     resolve_lightning_machine,
+    resolved_lightning_ssh_key,
+    sleep_lightning,
     spawn_lightning,
+    start_lightning,
     stop_lightning,
+    switch_lightning_machine,
 )
 from gbox.rex_client import (
     RexError,
@@ -111,6 +127,8 @@ colab_app = typer.Typer(help="Colab provider commands.", no_args_is_help=True)
 app.add_typer(colab_app, name="colab")
 lightning_app = typer.Typer(help="Lightning AI provider commands.", no_args_is_help=True)
 app.add_typer(lightning_app, name="lightning")
+exit_app = typer.Typer(help="Use a box as a Tailscale exit node.", no_args_is_help=True)
+app.add_typer(exit_app, name="exit")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -618,6 +636,16 @@ def _spawn_box(
             _print_error(f"Could not roll back box {short_name(record.name)!r}: {detail}")
         raise typer.Exit(1)
 
+    _print_box_ready_panel(record, title=f"gbox {prov} spawn", open_rex=open_rex)
+    _maybe_autoupdate()
+
+
+def _print_box_ready_panel(
+    record: BoxRecord,
+    *,
+    title: str,
+    open_rex: bool = False,
+) -> None:
     if open_rex and record.rex_enabled:
         try:
             if find_rex_binary():
@@ -628,34 +656,430 @@ def _spawn_box(
             err_console.print(f"[yellow]Warning:[/yellow] Could not open Rex: {escape(redact_secrets(str(exc)))}")
 
     lines = [
-        f"[bold green]Box ready:[/bold green] [bold]{record.name}[/bold] ({record.provider} · {record.accelerator} · {record.transport})",
+        f"[bold green]Box ready:[/bold green] [bold]{escape(record.name)}[/bold] ({record.provider} · {escape(record.accelerator)} · {record.transport})",
         "",
-        f"  [cyan]SSH:[/cyan]        ssh {record.ssh_host}",
-        f"  [cyan]gbox SSH:[/cyan]   gbox box ssh {record.name}",
     ]
+    if record.provider == "lightning" and record.transport == "lightning-cli":
+        key_path = resolved_lightning_ssh_key(load_config())
+        lines.extend(
+            [
+                f"  [yellow]SSH pending:[/yellow] Add {escape(str(key_path))}.pub at https://lightning.ai/settings/keys",
+                "               (If rejected as already in use: create a new key and run `gbox config set lightning_ssh_key <path>`)",
+                f"  [cyan]Then connect:[/cyan] ssh {escape(record.ssh_host)}   (or `gbox lightning start {escape(record.name)}`)",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"  [cyan]SSH:[/cyan]        ssh {escape(record.ssh_host)}",
+                f"  [cyan]gbox SSH:[/cyan]   gbox box ssh {escape(record.name)}",
+            ]
+        )
+    if record.cloned_from:
+        lines.append(f"  [cyan]Cloned from:[/cyan] {escape(record.cloned_from)}")
     if record.rex_enabled:
         endpoints_str = (
-            ", ".join(record.rex_endpoints)
+            ", ".join(escape(ep) for ep in record.rex_endpoints)
             if record.rex_endpoints
-            else f"ssh://{record.ssh_host}"
+            else f"ssh://{escape(record.ssh_host)}"
         )
         lines.append(
-            f"  [cyan]Rex CLI:[/cyan]    rex -S {record.name} ls   (or `gbox box rex {record.name} ls`)"
+            f"  [cyan]Rex CLI:[/cyan]    rex -S {escape(record.name)} ls   (or `gbox box rex {escape(record.name)} ls`)"
         )
         lines.append(
-            f"  [cyan]Rex App:[/cyan]    Registered host [bold]{record.name}[/bold] → {endpoints_str}"
+            f"  [cyan]Rex App:[/cyan]    Registered host [bold]{escape(record.name)}[/bold] → {endpoints_str}"
         )
     if record.provider == "kaggle" and record.idle_mins > 0:
         lines.append(
             f"  [cyan]Auto-idle:[/cyan]  Shuts down after {record.idle_mins}m with no SSH/Rex/GPU activity"
         )
-    elif record.provider == "lightning" and record.idle_mins > 0:
-        lines.append(
-            f"  [cyan]Auto-sleep:[/cyan] Stops after {record.idle_mins}m idle via Lightning auto-sleep"
-        )
-    lines.append(f"  [cyan]Teardown:[/cyan]   gbox box rm {record.name}")
+    elif record.provider == "lightning":
+        if record.idle_mins > 0:
+            lines.append(
+                f"  [cyan]Auto-sleep:[/cyan] Stops after {record.idle_mins}m idle via Lightning auto-sleep"
+            )
+        lines.append(f"  [cyan]Sleep:[/cyan]      gbox box sleep {escape(record.name)}   (keeps persistent disk)")
+        lines.append(f"  [cyan]Clone:[/cyan]      gbox box clone {escape(record.name)}")
+    lines.append(f"  [cyan]Teardown:[/cyan]   gbox box rm {escape(record.name)}")
 
-    console.print(Panel("\n".join(lines), title=f"gbox {prov} spawn", border_style="green"))
+    console.print(Panel("\n".join(lines), title=title, border_style="green"))
+
+
+def _generate_clone_name(source_name: str, existing: dict[str, BoxRecord]) -> str:
+    base = re.sub(r"[^a-zA-Z0-9_-]+", "-", source_name).strip("-_")[:40] or "box"
+    for _ in range(16):
+        suffix = generate_box_name("l", "c").rsplit("-", 1)[-1]
+        candidate = f"{base}-clone-{suffix}"[:63]
+        if candidate not in existing and candidate != source_name:
+            return validate_box_name(candidate)
+    return generate_box_name("lightning", "clone")
+
+
+def _clone_box(
+    source: str,
+    name: Optional[str],
+    gpu: Optional[str],
+    vcpu: Optional[str],
+    target_teamspace: Optional[str],
+    interruptible: bool,
+    idle_mins: Optional[int],
+    hours: Optional[float],
+    no_rex: bool,
+    open_rex: bool,
+    timeout: Optional[int],
+) -> None:
+    _require_lookup_name(source)
+    cfg = load_config()
+    existing = load_boxes()
+    source_record = existing.get(source)
+    if source_record is not None and source_record.provider != "lightning":
+        _print_error(
+            f"Box {short_name(source)!r} is a {source_record.provider} box. "
+            "Persistent cloning is supported for Lightning AI boxes (Colab/Kaggle runtimes are ephemeral)."
+        )
+        raise typer.Exit(1)
+
+    acq: _AcquisitionLog | None = None
+    try:
+        eff_timeout = 600 if timeout is None else timeout
+        if hours is not None and (not math.isfinite(hours * 3600) or hours * 3600 < 1):
+            raise ValueError("--hours must be at least 1 second (>= 0.00028 hours).")
+        if idle_mins is not None and not 0 <= idle_mins <= MAX_IDLE_MINS:
+            raise ValueError(f"--idle-mins must be between 0 and {MAX_IDLE_MINS}.")
+        if not 0 < eff_timeout <= float_info.max:
+            raise ValueError("--timeout must be > 0 and representable in seconds.")
+
+        dest_name = validate_box_name(name) if name is not None else _generate_clone_name(source, existing)
+        if dest_name in existing:
+            err_console.print(
+                f"[red]Box '{dest_name}' already exists in gbox state. "
+                f"Remove it first with `gbox box rm {dest_name}` or pick another name.[/red]"
+            )
+            raise typer.Exit(1)
+
+        acq = _AcquisitionLog(f"Cloning Lightning box '{source}' → '{dest_name}'")
+        record = clone_lightning(
+            source_name=source,
+            dest_name=dest_name,
+            cfg=cfg,
+            source_record=source_record,
+            target_teamspace=(target_teamspace or "").strip(),
+            gpu=gpu,
+            vcpu=vcpu,
+            interruptible=interruptible,
+            idle_mins=idle_mins,
+            max_hours=hours,
+            install_rex=not no_rex,
+            boot_timeout=eff_timeout,
+            on_status=acq.update,
+        )
+    except (
+        LightningError,
+        RexError,
+        ValueError,
+        subprocess.SubprocessError,
+        OSError,
+    ) as exc:
+        if acq is not None:
+            acq.finish(ok=False)
+        _print_error(exc)
+        raise typer.Exit(1)
+    except BaseException:
+        if acq is not None:
+            acq.finish(ok=False)
+        raise
+
+    try:
+        upsert_box(record)
+        if acq is not None:
+            acq.finish(ok=True)
+    except OSError as exc:
+        if acq is not None:
+            acq.finish(ok=False)
+        _print_error(f"Could not save cloned box state: {exc}")
+        try:
+            _, stopped, detail = _stop_one(record)
+        except (LightningError, RexError, OSError, subprocess.SubprocessError) as cleanup_exc:
+            stopped, detail = False, str(cleanup_exc)
+        if not stopped:
+            _print_error(f"Could not roll back cloned box {short_name(record.name)!r}: {detail}")
+        raise typer.Exit(1)
+
+    _print_box_ready_panel(record, title="gbox lightning clone", open_rex=open_rex)
+    _maybe_autoupdate()
+
+
+def _sleep_boxes(name: Optional[str], all_boxes: bool) -> None:
+    if all_boxes and name is not None:
+        err_console.print("[red]Provide a box name or --all, not both.[/red]")
+        raise typer.Exit(1)
+    boxes = load_boxes()
+    if all_boxes:
+        targets = [rec for rec in boxes.values() if rec.provider == "lightning"]
+        if not targets:
+            console.print("[dim]No Lightning boxes to sleep.[/dim]")
+            return
+    elif name is not None:
+        _require_lookup_name(name)
+        rec = boxes.get(name)
+        if not rec:
+            err_console.print(
+                f"[red]No managed box named {escape(repr(short_name(redact_secrets(name))))}. Run `gbox box ls` to see active boxes.[/red]"
+            )
+            raise typer.Exit(1)
+        if rec.provider != "lightning":
+            _print_error(
+                f"Box {short_name(rec.name)!r} is a {rec.provider} box. "
+                "Persistent sleep is only supported for Lightning AI boxes (use `gbox box rm` for Colab/Kaggle)."
+            )
+            raise typer.Exit(1)
+        targets = [rec]
+    else:
+        err_console.print("[red]Provide a box name or pass `--all`.[/red]")
+        raise typer.Exit(1)
+
+    def _sleep_one(rec: BoxRecord) -> tuple[BoxRecord, bool, str]:
+        ok, detail = sleep_lightning(rec)
+        return rec, ok, detail
+
+    had_error = False
+    with console.status(f"[cyan]Sleeping {len(targets)} Lightning box(es)...[/cyan]"):
+        with ThreadPoolExecutor(max_workers=min(6, len(targets))) as pool:
+            results = list(pool.map(_sleep_one, targets))
+
+    for rec, ok, detail in results:
+        name_display = escape(short_name(rec.name))
+        if ok:
+            console.print(
+                f"[green]Slept '{name_display}'[/green] [dim](disk preserved — wake anytime with `gbox box start {name_display}`)[/dim]"
+            )
+        else:
+            had_error = True
+            safe_detail = escape(_ANSI_MULTILINE_RE.sub("", redact_secrets(detail)))
+            err_console.print(f"[red]Failed to sleep '{name_display}': {safe_detail}[/red]")
+
+    if had_error:
+        raise typer.Exit(1)
+    _maybe_autoupdate()
+
+
+def _start_box(
+    name: str,
+    gpu: Optional[str],
+    vcpu: Optional[str],
+    interruptible: bool,
+    hours: Optional[float],
+    no_rex: bool,
+    open_rex: bool,
+    timeout: Optional[int],
+) -> None:
+    _require_lookup_name(name)
+    boxes = load_boxes()
+    rec = boxes.get(name)
+    if not rec:
+        err_console.print(
+            f"[red]No managed box named {escape(repr(short_name(redact_secrets(name))))}. "
+            f"Use `gbox lightning attach {escape(short_name(name))}` to adopt an existing Studio.[/red]"
+        )
+        raise typer.Exit(1)
+    if rec.provider != "lightning":
+        _print_error(
+            f"Box {short_name(rec.name)!r} is a {rec.provider} box. "
+            "Persistent wake/start is supported for Lightning AI boxes."
+        )
+        raise typer.Exit(1)
+
+    cfg = load_config()
+    acq: _AcquisitionLog | None = None
+    try:
+        eff_timeout = 600 if timeout is None else timeout
+        if hours is not None and (not math.isfinite(hours * 3600) or hours * 3600 < 1):
+            raise ValueError("--hours must be at least 1 second (>= 0.00028 hours).")
+        if not 0 < eff_timeout <= float_info.max:
+            raise ValueError("--timeout must be > 0 and representable in seconds.")
+        acq = _AcquisitionLog(f"Starting Lightning box '{rec.name}'")
+        updated = start_lightning(
+            rec,
+            cfg,
+            gpu=gpu,
+            vcpu=vcpu,
+            interruptible=interruptible,
+            max_hours=hours,
+            boot_timeout=eff_timeout,
+            install_rex=False if no_rex else None,
+            on_status=acq.update,
+        )
+    except (
+        LightningError,
+        RexError,
+        ValueError,
+        subprocess.SubprocessError,
+        OSError,
+    ) as exc:
+        if acq is not None:
+            acq.finish(ok=False)
+        _print_error(exc)
+        raise typer.Exit(1)
+    except BaseException:
+        if acq is not None:
+            acq.finish(ok=False)
+        raise
+
+    try:
+        upsert_box(updated)
+        if acq is not None:
+            acq.finish(ok=True)
+    except OSError as exc:
+        if acq is not None:
+            acq.finish(ok=False)
+        _print_error(f"Could not save updated box state: {exc}")
+        raise typer.Exit(1)
+
+    _print_box_ready_panel(updated, title="gbox lightning start", open_rex=open_rex)
+    _maybe_autoupdate()
+
+
+def _switch_box_machine(
+    name: str,
+    gpu: Optional[str],
+    vcpu: Optional[str],
+    interruptible: bool,
+    timeout: Optional[int],
+) -> None:
+    _require_lookup_name(name)
+    boxes = load_boxes()
+    rec = boxes.get(name)
+    if not rec:
+        err_console.print(
+            f"[red]No managed box named {escape(repr(short_name(redact_secrets(name))))}. Run `gbox box ls` to see active boxes.[/red]"
+        )
+        raise typer.Exit(1)
+    if rec.provider != "lightning":
+        _print_error(
+            f"Box {short_name(rec.name)!r} is a {rec.provider} box. "
+            "In-place machine switching is supported for Lightning AI boxes."
+        )
+        raise typer.Exit(1)
+    if gpu is None and vcpu is None:
+        _print_error("Specify `--vcpu N` or `--gpu TYPE` to switch machines.")
+        raise typer.Exit(1)
+
+    cfg = load_config()
+    acq: _AcquisitionLog | None = None
+    try:
+        eff_timeout = 600 if timeout is None else timeout
+        if not 0 < eff_timeout <= float_info.max:
+            raise ValueError("--timeout must be > 0 and representable in seconds.")
+        acq = _AcquisitionLog(f"Switching machine for Lightning box '{rec.name}'")
+        updated = switch_lightning_machine(
+            rec,
+            cfg,
+            gpu=gpu,
+            vcpu=vcpu,
+            interruptible=interruptible,
+            boot_timeout=eff_timeout,
+            on_status=acq.update,
+        )
+    except (
+        LightningError,
+        RexError,
+        ValueError,
+        subprocess.SubprocessError,
+        OSError,
+    ) as exc:
+        if acq is not None:
+            acq.finish(ok=False)
+        _print_error(exc)
+        raise typer.Exit(1)
+    except BaseException:
+        if acq is not None:
+            acq.finish(ok=False)
+        raise
+
+    try:
+        upsert_box(updated)
+        if acq is not None:
+            acq.finish(ok=True)
+    except OSError as exc:
+        if acq is not None:
+            acq.finish(ok=False)
+        _print_error(f"Could not save updated box state: {exc}")
+        raise typer.Exit(1)
+
+    _print_box_ready_panel(updated, title="gbox lightning switch", open_rex=False)
+    _maybe_autoupdate()
+
+
+def _attach_lightning_box(
+    name: str,
+    teamspace: Optional[str],
+    gpu: Optional[str],
+    vcpu: Optional[str],
+    interruptible: bool,
+    hours: Optional[float],
+    start_if_stopped: bool,
+    no_rex: bool,
+    open_rex: bool,
+    timeout: Optional[int],
+) -> None:
+    _require_lookup_name(name)
+    cfg = load_config()
+    existing = load_boxes()
+    if name in existing:
+        err_console.print(
+            f"[red]Box '{escape(short_name(name))}' is already managed by gbox.[/red]"
+        )
+        raise typer.Exit(1)
+
+    acq: _AcquisitionLog | None = None
+    try:
+        eff_timeout = 600 if timeout is None else timeout
+        if hours is not None and (not math.isfinite(hours * 3600) or hours * 3600 < 1):
+            raise ValueError("--hours must be at least 1 second (>= 0.00028 hours).")
+        if not 0 < eff_timeout <= float_info.max:
+            raise ValueError("--timeout must be > 0 and representable in seconds.")
+        acq = _AcquisitionLog(f"Attaching Lightning Studio '{name}'")
+        record = attach_lightning(
+            name=name,
+            cfg=cfg,
+            teamspace=(teamspace or "").strip(),
+            start_if_stopped=start_if_stopped,
+            gpu=gpu,
+            vcpu=vcpu,
+            interruptible=interruptible,
+            max_hours=hours,
+            install_rex=not no_rex,
+            boot_timeout=eff_timeout,
+            on_status=acq.update,
+        )
+    except (
+        LightningError,
+        RexError,
+        ValueError,
+        subprocess.SubprocessError,
+        OSError,
+    ) as exc:
+        if acq is not None:
+            acq.finish(ok=False)
+        _print_error(exc)
+        raise typer.Exit(1)
+    except BaseException:
+        if acq is not None:
+            acq.finish(ok=False)
+        raise
+
+    try:
+        upsert_box(record)
+        if acq is not None:
+            acq.finish(ok=True)
+    except OSError as exc:
+        if acq is not None:
+            acq.finish(ok=False)
+        _print_error(f"Could not save attached box state: {exc}")
+        cleanup_lightning_local(record)
+        raise typer.Exit(1)
+
+    _print_box_ready_panel(record, title="gbox lightning attach", open_rex=open_rex)
     _maybe_autoupdate()
 
 
@@ -711,6 +1135,98 @@ colab_app.command("spawn")(_make_spawn_command("colab"))
 lightning_app.command("spawn")(_make_spawn_command("lightning"))
 
 
+@box_app.command("clone")
+@lightning_app.command("clone")
+@lightning_app.command("duplicate", hidden=True)
+def clone_box_cmd(
+    source: Annotated[str, typer.Argument(help="Source Lightning box or Studio name to clone")],
+    name: _BoxNameArgument = None,
+    gpu: _GpuOption = None,
+    vcpu: _VcpuOption = None,
+    target_teamspace: Annotated[
+        Optional[str],
+        typer.Option("--target-teamspace", help="Destination Lightning teamspace (optional)"),
+    ] = None,
+    interruptible: _InterruptibleOption = False,
+    idle_mins: _IdleMinsOption = None,
+    hours: _HoursOption = None,
+    no_rex: _NoRexOption = False,
+    open_rex: _OpenRexOption = False,
+    timeout: _TimeoutOption = None,
+) -> None:
+    """Clone/duplicate a Lightning AI box or Studio into a new independent persistent box."""
+    _clone_box(
+        source, name, gpu, vcpu, target_teamspace, interruptible,
+        idle_mins, hours, no_rex, open_rex, timeout,
+    )
+
+
+@box_app.command("sleep")
+@lightning_app.command("sleep")
+def sleep_box_cmd(
+    name: Annotated[Optional[str], typer.Argument(help="Lightning box name to sleep")] = None,
+    all_boxes: Annotated[
+        bool, typer.Option("--all", "-a", help="Sleep all managed Lightning boxes")
+    ] = False,
+) -> None:
+    """Stop (sleep) a Lightning AI box without deleting its persistent disk."""
+    _sleep_boxes(name, all_boxes)
+
+
+@box_app.command("start")
+@lightning_app.command("start")
+def start_box_cmd(
+    name: Annotated[str, typer.Argument(help="Lightning box name to start/wake")],
+    gpu: _GpuOption = None,
+    vcpu: _VcpuOption = None,
+    interruptible: _InterruptibleOption = False,
+    hours: _HoursOption = None,
+    no_rex: _NoRexOption = False,
+    open_rex: _OpenRexOption = False,
+    timeout: _TimeoutOption = None,
+) -> None:
+    """Start (wake) a sleeping Lightning AI box, verify SSH, and restore Rex."""
+    _start_box(name, gpu, vcpu, interruptible, hours, no_rex, open_rex, timeout)
+
+
+@box_app.command("switch")
+@lightning_app.command("switch")
+def switch_box_cmd(
+    name: Annotated[str, typer.Argument(help="Lightning box name")],
+    gpu: _GpuOption = None,
+    vcpu: _VcpuOption = None,
+    interruptible: _InterruptibleOption = False,
+    timeout: _TimeoutOption = None,
+) -> None:
+    """Switch a Lightning AI box to another vCPU or GPU machine without losing disk state."""
+    _switch_box_machine(name, gpu, vcpu, interruptible, timeout)
+
+
+@lightning_app.command("attach")
+def attach_lightning_cmd(
+    name: Annotated[str, typer.Argument(help="Existing Lightning Studio name to adopt")],
+    teamspace: Annotated[
+        Optional[str],
+        typer.Option("--teamspace", help="Lightning teamspace (owner/teamspace) if not default"),
+    ] = None,
+    gpu: _GpuOption = None,
+    vcpu: _VcpuOption = None,
+    interruptible: _InterruptibleOption = False,
+    hours: _HoursOption = None,
+    start: Annotated[
+        bool,
+        typer.Option("--start/--no-start", help="Start the Studio if it is currently sleeping"),
+    ] = True,
+    no_rex: _NoRexOption = False,
+    open_rex: _OpenRexOption = False,
+    timeout: _TimeoutOption = None,
+) -> None:
+    """Adopt an existing Lightning Studio into gbox (SSH config, Rex, and local state)."""
+    _attach_lightning_box(
+        name, teamspace, gpu, vcpu, interruptible, hours, start, no_rex, open_rex, timeout,
+    )
+
+
 @app.command("ls", hidden=True)
 @box_app.command("ls")
 def list_boxes(
@@ -732,8 +1248,9 @@ def list_boxes(
         return
 
     health: dict[str, str] = {}
+    lightning_states: dict[str, dict[str, str]] = {}
     if check:
-        with console.status("[cyan]Checking Rex host reachability...[/cyan]"):
+        with console.status("[cyan]Checking box status and Rex reachability...[/cyan]"):
             raw = check_hosts(list(boxes.keys()))
             hosts_list = (
                 raw.get("hosts", [])
@@ -743,6 +1260,13 @@ def list_boxes(
             for item in hosts_list:
                 if isinstance(item, dict) and item.get("label"):
                     health[str(item["label"])] = str(item.get("status", "?"))
+            lightning_recs = [rec for rec in boxes.values() if rec.provider == "lightning"]
+            if lightning_recs:
+                with ThreadPoolExecutor(max_workers=min(6, len(lightning_recs))) as pool:
+                    for rec, st_info in zip(
+                        lightning_recs, pool.map(get_lightning_studio_status, lightning_recs)
+                    ):
+                        lightning_states[rec.name] = st_info
 
     table = Table(title="Managed Boxes")
     table.add_column("Name", style="bold cyan", no_wrap=True)
@@ -767,10 +1291,15 @@ def list_boxes(
         ]
         if check:
             st = health.get(rec.name, "-")
+            lst = lightning_states.get(rec.name, {}).get("state", "")
+            if rec.provider == "lightning" and lst in {"sleeping", "starting", "missing", "mismatch"}:
+                st = lst
+            elif rec.provider == "lightning" and st == "-" and lst:
+                st = lst
             color = (
                 "green"
-                if st.lower() in {"reachable", "ok", "online"}
-                else ("yellow" if st == "-" else "red")
+                if st.lower() in {"reachable", "ok", "online", "running"}
+                else ("yellow" if st.lower() in {"-", "sleeping", "starting", "unknown"} else "red")
             )
             row.append(f"[{color}]{_safe_cell(st)}[/{color}]")
         table.add_row(*row)
@@ -1170,24 +1699,60 @@ def prune(
 
     records = list(boxes.values())
 
-    def _check_one(rec: BoxRecord) -> tuple[BoxRecord, bool, str]:
+    def _check_one(rec: BoxRecord) -> tuple[BoxRecord, str, str]:
+        if rec.provider == "lightning":
+            st = get_lightning_studio_status(rec)
+            state = st.get("state", "unknown")
+            if state == "sleeping":
+                return rec, "sleeping", ""
+            if state == "starting":
+                return rec, "starting", ""
+            if state == "missing":
+                return rec, "missing", "deleted remotely"
+            if state == "mismatch":
+                return rec, "skipped", st.get("detail", "Studio ID mismatch")
+            if state == "running" and rec.transport == "lightning-cli":
+                return rec, "reachable", ""
         ok, err = probe_ssh(rec.ssh_host, retries=2, delay=1.5, overall_timeout=15.0)
-        return rec, ok, err
+        return rec, ("reachable" if ok else "unreachable"), err
 
     with console.status(f"[cyan]Checking {len(records)} box(es) in parallel...[/cyan]"):
         with ThreadPoolExecutor(max_workers=min(6, len(records))) as pool:
             checks = list(pool.map(_check_one, records))
 
     stale: list[BoxRecord] = []
-    for rec, ok, _err in checks:
-        if ok:
-            console.print(f"[green]Reachable:[/green]   {escape(short_name(rec.name))} ({rec.provider})")
+    preserved_sleeping = 0
+    skipped = 0
+    for rec, state, err in checks:
+        safe_box = escape(short_name(rec.name))
+        if state == "reachable":
+            console.print(f"[green]Reachable:[/green]   {safe_box} ({rec.provider})")
+        elif state == "sleeping":
+            preserved_sleeping += 1
+            console.print(
+                f"[cyan]Sleeping:[/cyan]    {safe_box} ({rec.provider} · persistent disk preserved; wake with `gbox box start {safe_box}`)"
+            )
+        elif state == "starting":
+            skipped += 1
+            console.print(f"[cyan]Starting:[/cyan]    {safe_box} ({rec.provider} · skipped)")
+        elif state == "skipped":
+            skipped += 1
+            safe_err = escape(_ANSI_MULTILINE_RE.sub("", redact_secrets(err)))
+            console.print(f"[yellow]Skipped:[/yellow]     {safe_box} ({rec.provider} · {safe_err})")
+        elif state == "missing":
+            console.print(f"[yellow]Missing:[/yellow]     {safe_box} ({rec.provider} · deleted remotely)")
+            stale.append(rec)
         else:
-            console.print(f"[yellow]Unreachable:[/yellow] {escape(short_name(rec.name))} ({rec.provider})")
+            console.print(f"[yellow]Unreachable:[/yellow] {safe_box} ({rec.provider})")
             stale.append(rec)
 
     if not stale:
-        console.print("[green]All managed boxes are reachable.[/green]")
+        if preserved_sleeping or skipped:
+            console.print(
+                f"[green]Nothing to prune[/green] [dim]({preserved_sleeping} sleeping preserved, {skipped} skipped; remove explicitly with `gbox box rm <name>`).[/dim]"
+            )
+        else:
+            console.print("[green]All managed boxes are reachable.[/green]")
         return
 
     if not yes:
@@ -1319,7 +1884,7 @@ def config_set(
                     raise ValueError(f"Invalid {key}: {exc}") from None
             if key == "lightning_teamspace":
                 typed_val = validate_lightning_teamspace(value)
-            if key == "ssh_key" and typed_val != "":
+            if key in {"ssh_key", "lightning_ssh_key"} and typed_val != "":
                 typed_val = validate_ssh_key_setting(typed_val)
             if key == "tailscale_auth_key" and not re.fullmatch(r"tskey-[A-Za-z0-9_-]+", value):
                 raise ValueError("tailscale_auth_key must start with tskey- and contain no whitespace or control characters.")
@@ -1340,6 +1905,8 @@ def config_set(
     _save_config_or_exit(cfg)
     if key == "ssh_key" and typed_val == "":
         console.print("[green]Reset ssh_key to auto-detection.[/green]")
+    elif key == "lightning_ssh_key" and typed_val == "":
+        console.print("[green]Reset lightning_ssh_key to default.[/green]")
     else:
         shown = "***" if key == "tailscale_auth_key" else escape(_ANSI_CTRL_RE.sub("", str(typed_val)))
         console.print(f"[green]Set {key} = {shown}[/green]")
@@ -1675,12 +2242,34 @@ def doctor() -> None:
         l_ver = lightning_version() or "installed"
         l_auth_ok, l_auth_detail = lightning_auth_status()
         l_teamspace = effective_lightning_teamspace(cfg)
-        l_key = "ssh key ready" if lightning_ssh_key_ready() else "ssh key missing"
-        l_extra = f"teamspace: {l_teamspace}" if l_teamspace else "teamspace: unset"
+        l_teamspaces: list[str] = []
+        if l_auth_ok and not l_teamspace:
+            l_teamspaces = list_lightning_teamspaces()
+        if l_teamspace:
+            ts_text = f"teamspace: {l_teamspace}"
+            ts_ok = True
+        elif len(l_teamspaces) == 1:
+            ts_text = f"teamspace: {l_teamspaces[0]} (auto)"
+            ts_ok = True
+        elif len(l_teamspaces) > 1:
+            ts_text = f"teamspace: unset (choices: {', '.join(l_teamspaces)})"
+            ts_ok = False
+        else:
+            ts_text = "teamspace: unset"
+            ts_ok = False
+        l_key_path = resolved_lightning_ssh_key(cfg)
+        l_key_ready = lightning_ssh_key_ready(cfg) if cfg.lightning_ssh_key else lightning_ssh_key_ready()
+        if l_key_ready:
+            l_key_text = f"ssh key: {l_key_path}.pub"
+            if l_auth_ok and lightning_auth_is_browser_login(l_auth_detail):
+                l_key_text += " (browser login: add manually at lightning.ai/settings/keys; change with lightning_ssh_key)"
+        else:
+            l_key_text = f"ssh key missing ({l_key_path}.pub)"
+        l_status = "[green]OK[/green]" if (l_auth_ok and ts_ok and l_key_ready) else "[yellow]WARN[/yellow]"
         table.add_row(
             "Lightning CLI",
-            "[green]OK[/green]" if l_auth_ok else "[yellow]WARN[/yellow]",
-            _safe_cell(f"{l_ver} ({lightning_bin}) · {l_auth_detail} · {l_key} · {l_extra}"),
+            l_status,
+            _safe_cell(f"{l_ver} ({lightning_bin}) · {l_auth_detail} · {ts_text} · {l_key_text}"),
         )
     else:
         table.add_row(
@@ -1688,6 +2277,13 @@ def doctor() -> None:
             "[red]MISSING[/red]",
             "brew install lightning-ai/tap/lightning (or lightning.ai/cli/install.sh)",
         )
+
+    ts_bin = shutil.which("tailscale")
+    table.add_row(
+        "Tailscale CLI",
+        "[green]OK[/green]" if ts_bin else "[yellow]OPTIONAL[/yellow]",
+        _safe_cell(ts_bin) if ts_bin else "Install Tailscale for `gbox exit` and tailnet routing",
+    )
 
     cf_bin = shutil.which("cloudflared")
     table.add_row(
@@ -1712,6 +2308,136 @@ def doctor() -> None:
     )
 
     console.print(table)
+
+
+@exit_app.command("up")
+def exit_up(
+    name: Annotated[str, typer.Argument(help="Managed box name to use as a Tailscale exit node")],
+    setup_only: Annotated[
+        bool,
+        typer.Option("--setup-only", help="Configure exit node on the box without changing local routing"),
+    ] = False,
+) -> None:
+    """Configure a box as a Tailscale exit node and route this computer's traffic through it."""
+    _require_lookup_name(name)
+    boxes = load_boxes()
+    rec = boxes.get(name)
+    if not rec:
+        _print_error(f"No managed box named {short_name(name)!r}. Run `gbox box ls` to see active boxes.")
+        raise typer.Exit(1)
+
+    cfg = load_config()
+    acq = _AcquisitionLog(f"Configuring exit node '{rec.name}'")
+    try:
+        result = enable_exit_node(rec, cfg, setup_only=setup_only, on_status=acq.update)
+        acq.finish(ok=True)
+    except (ExitNodeError, LightningError, ValueError, subprocess.SubprocessError, OSError) as exc:
+        acq.finish(ok=False)
+        _print_error(exc)
+        raise typer.Exit(1)
+    except BaseException:
+        acq.finish(ok=False)
+        raise
+
+    state = result.get("status")
+    mode = _safe_cell(result.get("mode") or "userspace")
+    node = _safe_cell(result.get("node") or rec.name)
+    if state == "needs_login":
+        auth_url = str(result.get("auth_url") or "")
+        lines = [
+            f"[bold yellow]Tailscale login required on '{_safe_cell(rec.name)}'[/bold yellow] (mode: {mode})",
+            "",
+        ]
+        if auth_url:
+            lines.append(f"  [cyan]Open URL:[/cyan]    {escape(auth_url)}")
+        lines.extend(
+            [
+                f"  [cyan]Approve at:[/cyan]  {EXIT_NODE_APPROVAL_URL} (Edit route settings → Use as exit node)",
+                f"  [cyan]Then run:[/cyan]    gbox exit up {_safe_cell(rec.name)}",
+            ]
+        )
+        console.print(Panel("\n".join(lines), title="gbox exit up", border_style="yellow"))
+        return
+
+    if state == "needs_approval":
+        lines = [
+            f"[bold yellow]Exit node advertised on '{node}'[/bold yellow] (mode: {mode}), waiting for admin approval.",
+            "",
+            f"  [cyan]Approve at:[/cyan]  {EXIT_NODE_APPROVAL_URL}",
+            "               Open the machine menu → Edit route settings → enable 'Use as exit node'.",
+            f"  [cyan]Then run:[/cyan]    gbox exit up {_safe_cell(rec.name)}",
+        ]
+        console.print(Panel("\n".join(lines), title="gbox exit up", border_style="yellow"))
+        return
+
+    if state == "configured":
+        console.print(
+            f"[green]Configured '{node}' as a Tailscale exit node[/green] (mode: {mode}). "
+            f"Approve it at {EXIT_NODE_APPROVAL_URL} if needed, then run `gbox exit up {_safe_cell(rec.name)}`."
+        )
+        return
+
+    exit_ip = _safe_cell(result.get("exit_ip") or "ok")
+    lines = [
+        f"[bold green]Exit node active:[/bold green] [bold]{node}[/bold] (mode: {mode} · LAN access enabled)",
+        "",
+        f"  [cyan]Verified egress:[/cyan] {exit_ip}",
+        "  [cyan]Status:[/cyan]          gbox exit status",
+        "  [cyan]Turn off:[/cyan]        gbox exit off",
+    ]
+    console.print(Panel("\n".join(lines), title="gbox exit up", border_style="green"))
+
+
+@exit_app.command("status")
+def exit_status() -> None:
+    """Show the active Tailscale exit node and any gbox boxes advertising exit-node routes."""
+    boxes = load_boxes()
+    try:
+        info = get_exit_node_status(boxes)
+    except ExitNodeError as exc:
+        _print_error(exc)
+        raise typer.Exit(1)
+
+    active = str(info.get("active_node") or "")
+    online = info.get("active_online")
+    backend = _safe_cell(info.get("backend_state") or "unknown")
+    if active:
+        state_badge = "[green]online[/green]" if online else "[yellow]offline[/yellow]"
+        console.print(f"[bold]Active exit node:[/bold] {_safe_cell(active)} ({state_badge}) · Tailscale: {backend}")
+    else:
+        console.print(f"[bold]Active exit node:[/bold] [dim]none[/dim] · Tailscale: {backend}")
+
+    peers = info.get("managed_peers") or []
+    if peers:
+        table = Table(title="Managed Boxes on Tailnet")
+        table.add_column("Box", style="bold cyan", no_wrap=True)
+        table.add_column("Provider", no_wrap=True)
+        table.add_column("Online", no_wrap=True)
+        table.add_column("Exit Node", no_wrap=True)
+        table.add_column("Active", no_wrap=True)
+        for p in peers:
+            approved = bool(p.get("approved"))
+            table.add_row(
+                _safe_cell(p.get("name") or "-"),
+                _safe_cell(p.get("provider") or "-"),
+                "[green]yes[/green]" if p.get("online") else "[yellow]no[/yellow]",
+                "[green]approved[/green]" if approved else "[yellow]needs approval[/yellow]",
+                "[green]active[/green]" if p.get("active") else "[dim]-[/dim]",
+            )
+        console.print(table)
+        if any(not p.get("approved") for p in peers):
+            console.print(f"[dim]Approve pending exit nodes at {EXIT_NODE_APPROVAL_URL}[/dim]")
+
+
+@exit_app.command("off")
+def exit_off() -> None:
+    """Stop routing this computer's traffic through a Tailscale exit node."""
+    try:
+        clear_local_exit_node()
+    except ExitNodeError as exc:
+        _print_error(exc)
+        raise typer.Exit(1)
+    console.print("[green]Exit node turned off.[/green]")
 
 
 if __name__ == "__main__":

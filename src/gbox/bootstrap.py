@@ -1,4 +1,4 @@
-"""Remote bootstrap scripts executed on spawned Colab and Kaggle VMs."""
+"""Remote bootstrap scripts executed on spawned Colab, Kaggle, and Lightning AI boxes."""
 
 from __future__ import annotations
 
@@ -51,14 +51,16 @@ def build_lightning_bootstrap_script(
     box_name: str,
     install_rex: bool = True,
     rex_channel: str = "preview",
+    reuse_running_rex: bool = False,
 ) -> str:
-    """Generate a script run inside a Lightning AI Studio to install and start Rex."""
+    """Generate a script run inside a Lightning AI Studio to ensure PATH, install, and start Rex."""
     safe_name = validate_box_name(box_name)
     safe_channel = validate_rex_channel(rex_channel)
     cfg = {
         "box_name": safe_name,
         "install_rex": install_rex,
         "rex_channel": safe_channel,
+        "reuse_running_rex": reuse_running_rex,
     }
     cfg_json_literal = json.dumps(json.dumps(cfg))
     return textwrap.dedent(
@@ -69,6 +71,7 @@ def build_lightning_bootstrap_script(
         import shutil
         import subprocess
         import tempfile
+        import time
         from pathlib import Path
 
         CFG = json.loads({cfg_json_literal})
@@ -83,6 +86,22 @@ def build_lightning_bootstrap_script(
                 raise RuntimeError("Command failed (" + str(res.returncode) + "): " + redact(" ".join(args)) + " " + redact(res.stdout[-800:]) + " " + redact(res.stderr[-800:]))
             return res
 
+        def ensure_local_bin_path() -> None:
+            local_bin = Path.home() / ".local" / "bin"
+            local_bin.mkdir(parents=True, exist_ok=True)
+            export_line = 'export PATH="$HOME/.local/bin:$PATH"'
+            for rc_name in (".bashrc", ".profile"):
+                rc = Path.home() / rc_name
+                try:
+                    existing = rc.read_text(encoding="utf-8") if rc.exists() else ""
+                    if ".local/bin" not in existing:
+                        with rc.open("a", encoding="utf-8") as f:
+                            if existing and not existing.endswith("\\n"):
+                                f.write("\\n")
+                            f.write(export_line + "\\n")
+                except OSError:
+                    pass
+
         def install_rex_binary() -> str:
             local_bin = Path.home() / ".local" / "bin" / "rex"
             existing = shutil.which("rex")
@@ -94,6 +113,7 @@ def build_lightning_bootstrap_script(
             try:
                 run_argv([
                     "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+                    "--connect-timeout", "15", "--max-time", "120",
                     "--retry", "3", "--retry-delay", "2",
                     "https://pkgs.superlogical.com/rex/install.sh",
                     "-o", str(installer),
@@ -109,14 +129,23 @@ def build_lightning_bootstrap_script(
             raise RuntimeError("Rex binary was not installed.")
 
         def start_rex(rex_bin: str) -> None:
+            if CFG.get("reuse_running_rex"):
+                status = run_argv([rex_bin, "server", "status"], check=False, timeout=15.0)
+                if status.returncode == 0:
+                    print("GBOX_READY_REX=ssh", flush=True)
+                    return
             run_argv([rex_bin, "server", "stop", "--discard"], check=False, timeout=30.0)
             res = run_argv([rex_bin, "server", "start", "--restore=false"], timeout=60.0)
-            status = run_argv([rex_bin, "server", "status"], check=False, timeout=30.0)
-            if status.returncode != 0:
-                raise RuntimeError(redact(res.stderr or res.stdout or "rex server did not start"))
-            print("GBOX_READY_REX=ssh", flush=True)
+            for _ in range(20):
+                status = run_argv([rex_bin, "server", "status"], check=False, timeout=15.0)
+                if status.returncode == 0:
+                    print("GBOX_READY_REX=ssh", flush=True)
+                    return
+                time.sleep(0.5)
+            raise RuntimeError(redact(res.stderr or res.stdout or "rex server did not start"))
 
         try:
+            ensure_local_bin_path()
             if CFG["install_rex"]:
                 rex_bin = install_rex_binary()
                 start_rex(rex_bin)
@@ -277,6 +306,7 @@ def build_colab_bootstrap_script(
                 try:
                     run_argv([
                         "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+                        "--connect-timeout", "15", "--max-time", "120",
                         "--retry", "3", "--retry-delay", "2",
                         "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
                         "-o", str(cf_tmp),
@@ -335,6 +365,7 @@ def build_colab_bootstrap_script(
                 try:
                     run_argv([
                         "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+                        "--connect-timeout", "15", "--max-time", "120",
                         "--retry", "3", "--retry-delay", "2",
                         "https://tailscale.com/install.sh", "-o", str(installer),
                     ])
@@ -623,6 +654,7 @@ def build_kaggle_bootstrap_script(
                 try:
                     run_argv([
                         "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+                        "--connect-timeout", "15", "--max-time", "120",
                         "--retry", "3", "--retry-delay", "2",
                         "https://pkgs.superlogical.com/rex/install.sh",
                         "-o", str(installer),
@@ -676,6 +708,7 @@ def build_kaggle_bootstrap_script(
                 try:
                     run_argv([
                         "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+                        "--connect-timeout", "15", "--max-time", "120",
                         "--retry", "3", "--retry-delay", "2",
                         "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
                         "-o", str(cf_tmp),
@@ -733,6 +766,7 @@ def build_kaggle_bootstrap_script(
                 try:
                     run_argv([
                         "curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+                        "--connect-timeout", "15", "--max-time", "120",
                         "--retry", "3", "--retry-delay", "2",
                         "https://tailscale.com/install.sh", "-o", str(installer),
                     ])
@@ -834,6 +868,30 @@ def build_kaggle_bootstrap_script(
                             pass
             return False
 
+        def ensure_daemons(use_ts: bool, ready: dict) -> None:
+            sshd_check = run_argv(["pgrep", "-f", "sshd_config.gbox"], check=False)
+            if sshd_check.returncode != 0:
+                log("[gbox] sshd exited unexpectedly; restarting...")
+                run_argv(["/usr/sbin/sshd", "-f", "/etc/ssh/sshd_config.gbox"], check=False)
+            if CFG["install_rex"] and shutil.which("rex"):
+                rex_st = run_argv(["rex", "server", "status"], check=False)
+                if rex_st.returncode != 0:
+                    log("[gbox] Rex server exited unexpectedly; restarting...")
+                    rex_marker = setup_rex()
+                    if rex_marker:
+                        ready["rex"] = rex_marker
+                        publish_ready(ready)
+            if not use_ts and CHILDREN and all(p.poll() is not None for p in CHILDREN):
+                log("[gbox] cloudflared exited unexpectedly; restarting tunnel...")
+                try:
+                    cf_host, cf_host_key = setup_cloudflared()
+                    ready["ssh_cf"] = cf_host
+                    if cf_host_key:
+                        ready["ssh_host_key"] = cf_host_key
+                    publish_ready(ready)
+                except Exception as exc:
+                    log(f"[gbox] cloudflared restart failed: {{exc}}")
+
         def main() -> None:
             try:
                 use_ts = CFG["transport"] == "tailscale" and bool(CFG["tailscale_auth_key"])
@@ -854,16 +912,21 @@ def build_kaggle_bootstrap_script(
 
                 start = time.time()
                 last_active = start
+                last_health = start
                 max_sec = CFG["max_seconds"]
                 idle_sec = CFG["idle_seconds"]
                 while time.time() - start < max_sec:
                     if any(p.exists() for p in STOP_FILES):
                         log("[gbox] Stop signal received. Exiting cleanly.")
                         break
+                    now = time.time()
+                    if now - last_health >= 30:
+                        last_health = now
+                        ensure_daemons(use_ts, ready)
                     if idle_sec > 0:
                         if is_box_active():
-                            last_active = time.time()
-                        elif time.time() - last_active >= idle_sec:
+                            last_active = now
+                        elif now - last_active >= idle_sec:
                             log(f"[gbox] Idle for {{idle_sec // 60}}m with no SSH/Rex/GPU activity. Shutting down to save Kaggle quota.")
                             break
                     time.sleep(5)
