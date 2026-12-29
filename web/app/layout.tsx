@@ -4,9 +4,9 @@ import { SpeedInsights } from "@vercel/speed-insights/next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "gbox — Colab and Kaggle GPUs over SSH and Rex",
+  title: "gbox — Lightning AI, Colab, and Kaggle over SSH and Rex",
   description:
-    "Spawn and connect to Google Colab and Kaggle GPU boxes over SSH and Superlogical Rex with one command.",
+    "Spawn and connect to Lightning AI, Google Colab, and Kaggle GPU/vCPU boxes over SSH, Superlogical Rex, and Tailscale exit nodes with one command.",
 };
 
 export default function RootLayout({

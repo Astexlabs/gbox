@@ -79,7 +79,7 @@ export default function Page() {
               </span>
               <br />
               <span>
-                Notebook GPUs
+                Cloud GPUs &amp; vCPUs
                 <br />
                 over SSH and <a className="rex-link" href="https://www.superlogical.com/rex" target="_blank" rel="noopener noreferrer">Rex</a>.
               </span>
@@ -88,7 +88,7 @@ export default function Page() {
               <a className="button primary" href="#download">
                 <span aria-hidden="true">↓</span> Quick start
               </a>
-              <a className="button secondary" href="https://github.com/astexlabs/gbox" target="_blank" rel="noopener noreferrer">
+              <a className="button secondary" href="https://github.com/Astexlabs/gbox" target="_blank" rel="noopener noreferrer">
                 <GitHubIcon /> GitHub
               </a>
             </div>
@@ -96,7 +96,7 @@ export default function Page() {
               className="platforms"
               aria-label="Supported platforms and tools"
             >
-              Your Colab Pro &amp; Kaggle runtimes
+              Lightning AI, Colab Pro &amp; Kaggle runtimes
             </ul>
           </div>
           <DesktopHero />
@@ -104,34 +104,37 @@ export default function Page() {
 
         <section className="section">
           <SectionGrid />
-          <h2>One CLI to start, connect to, and stop runtimes.</h2>
+          <h2>One CLI to spawn, connect to, sleep, and remove runtimes.</h2>
           <p>
-            Start a Colab Pro runtime from your terminal, or SSH into a Kaggle
-            notebook for an interactive shell. gBox gives each session a name
-            and cleans up when you stop.
+            Start a persistent Lightning AI Studio, a Colab Pro runtime, or a
+            Kaggle notebook from your terminal. gbox gives each box a clean
+            name, wires SSH and Rex, and cleans up when you remove it.
           </p>
         </section>
 
         <section className="section" id="transports">
-          <h2>Work inside your notebook from your terminal.</h2>
+          <h2>Work inside your cloud box from your terminal.</h2>
           <p>
-            Connect to Colab Pro or Kaggle from your terminal. gBox configures
-            the connection for each provider and handles fallbacks when needed.
+            Connect to Lightning AI, Colab Pro, or Kaggle from one interface.
+            gbox configures the right transport per provider and can turn any
+            box into a Tailscale exit node.
           </p>
           <div className="grid2">
             <BorderGlow {...glowSettings} className="card" backgroundColor="#1c1f1b">
               <h3>Transport per provider</h3>
               <p>
+                Lightning AI uses its native SSH gateway with persistent disks.
                 Colab uses native proxy mode. Kaggle uses a zero-secret
-                cloudflared tunnel. Add a Tailscale auth key and both get a
-                tailnet path with SSH fallback.
+                cloudflared tunnel, with optional Tailscale and exit-node
+                routing.
               </p>
             </BorderGlow>
             <BorderGlow {...glowSettings} className="card" backgroundColor="#1c1f1b">
               <h3>Local state that cleans up</h3>
               <p>
-                Box records, SSH blocks, known hosts, and Rex hosts update on up
-                and are removed on stop. No orphaned entries.
+                Box records, SSH blocks, known hosts, and Rex hosts update on
+                spawn and are removed on <code>gbox box rm</code>. Sleeping
+                Lightning Studios keep their disk.
               </p>
             </BorderGlow>
           </div>
@@ -158,8 +161,8 @@ export default function Page() {
                 <span className="code-prompt" aria-hidden="true">
                   ${" "}
                 </span>
-                <span className="code-command">gbox</span> colab spawn{" "}
-                <span className="code-option">--gpu</span> T4
+                <span className="code-command">gbox</span> lightning spawn{" "}
+                <span className="code-option">--vcpu</span> 4
               </span>
               <span className="code-line">
                 <span className="code-prompt" aria-hidden="true">
@@ -172,8 +175,7 @@ export default function Page() {
                 <span className="code-prompt" aria-hidden="true">
                   ${" "}
                 </span>
-                <span className="code-command">gbox</span> box ssh my-box{" "}
-                <span className="code-option">--</span> nvidia-smi
+                <span className="code-command">gbox</span> exit up my-box
               </span>
               <span className="code-line">
                 <span className="code-prompt" aria-hidden="true">
@@ -232,14 +234,14 @@ export default function Page() {
                 <rect x="12" y="12" width="8" height="8" rx="1" />
                 <path d="M12 4v4m4-4v4m4-4v4m-8 16v4m4-4v4m4-4v4M4 12h4m-4 4h4m-4 4h4m16-8h4m-4 4h4m-4 4h4" />
               </svg>
-              <strong>GPU choice</strong>T4, P100, and TPU shapes per provider.
+              <strong>Machine choice</strong>vCPU, T4, L4, A100, H100, and TPU shapes per provider.
             </li>
             <li>
               <svg viewBox="0 0 32 32" aria-hidden="true">
                 <circle cx="16" cy="17" r="10" />
                 <path d="M16 11v6l4 2M13 3h6m-3 0v4" />
               </svg>
-              <strong>Idle control</strong>Kaggle idle minutes and max hours.
+              <strong>Sleep &amp; exit nodes</strong>Lightning sleep/clone and Tailscale exit nodes.
             </li>
             <li>
               <svg viewBox="0 0 32 32" aria-hidden="true">
@@ -262,8 +264,8 @@ export default function Page() {
 
         <section className="section cta" id="download">
           <SectionGrid />
-          <h2>Start Colab Pro or Kaggle sessions.</h2>
-          <p>Check prerequisites, boot one box, stop it when done.</p>
+          <h2>Start Lightning AI, Colab Pro, or Kaggle sessions.</h2>
+          <p>Check prerequisites, boot one box, sleep or remove it when done.</p>
           <BorderGlow {...glowSettings} className="code-glow" backgroundColor="#191b19">
           <pre className="workflow-code">
             <code>
@@ -277,14 +279,14 @@ export default function Page() {
                 <span className="code-prompt" aria-hidden="true">
                   ${" "}
                 </span>
-                <span className="code-command">gbox</span> kaggle spawn{" "}
-                <span className="code-option">--gpu</span> T4
+                <span className="code-command">gbox</span> lightning spawn{" "}
+                <span className="code-option">--vcpu</span> 4
               </span>
               <span className="code-line">
                 <span className="code-prompt" aria-hidden="true">
                   ${" "}
                 </span>
-                <span className="code-command">gbox</span> box rm kaggle-t4-abc123
+                <span className="code-command">gbox</span> box rm lightning-cpu-abc123
               </span>
             </code>
           </pre>
@@ -300,7 +302,7 @@ export default function Page() {
               <span>Get started with gbox</span>
             </div>
             <div className="footer-actions">
-              <a className="button secondary" href="https://github.com/astexlabs/gbox" target="_blank" rel="noopener noreferrer">
+              <a className="button secondary" href="https://github.com/Astexlabs/gbox" target="_blank" rel="noopener noreferrer">
                 <GitHubIcon /> GitHub
               </a>
               <a className="button primary" href="#download">
@@ -319,7 +321,7 @@ export default function Page() {
             <span className="footer-rule flex-1" />
             <a href="#transports">Transports</a>
             <a href="#workflow">Workflow</a>
-            <span>Colab and Kaggle GPUs over SSH and Rex</span>
+            <span>Lightning AI, Colab, and Kaggle over SSH and Rex</span>
           </div>
         </footer>
       </main>

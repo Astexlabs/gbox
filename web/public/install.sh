@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
-# gbox bootstrap installer — hosted at https://domain.tld/install.sh
-# Usage: curl -fsSL https://domain.tld/install.sh | sh
+# gbox bootstrap installer — hosted at https://gbox.astexlabs.com/install.sh
+# Usage: curl -fsSL https://gbox.astexlabs.com/install.sh | sh
 
 set -eu
 
@@ -41,8 +41,8 @@ parse_flags() {
 gbox installer
 
 Usage:
-  curl -fsSL https://domain.tld/install.sh | sh
-  curl -fsSL https://domain.tld/install.sh | sh -s -- [OPTIONS]
+  curl -fsSL https://gbox.astexlabs.com/install.sh | sh
+  curl -fsSL https://gbox.astexlabs.com/install.sh | sh -s -- [OPTIONS]
 
 Options:
   -y, --yes            Non-interactive mode (accept defaults, skip auth prompts)
