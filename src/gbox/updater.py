@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import math
 import os
@@ -93,8 +94,34 @@ def _under_pytest() -> bool:
     return "PYTEST_CURRENT_TEST" in os.environ
 
 
+def is_local_install() -> bool:
+    """Return True when gbox was installed from a local path (file://) or editable checkout."""
+    try:
+        raw = importlib.metadata.distribution("gbox").read_text("direct_url.json")
+    except Exception:
+        return False
+    if not raw:
+        return False
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    url = str(data.get("url") or "").strip().lower()
+    if url.startswith("file://"):
+        return True
+    dir_info = data.get("dir_info")
+    return isinstance(dir_info, dict) and bool(dir_info.get("editable"))
+
+
 def update_disabled() -> bool:
-    return bool(os.environ.get(DISABLE_ENV)) or bool(os.environ.get("CI")) or _under_pytest()
+    return (
+        bool(os.environ.get(DISABLE_ENV))
+        or bool(os.environ.get("CI"))
+        or _under_pytest()
+        or is_local_install()
+    )
 
 
 def parse_version(version: str) -> tuple[int, ...]:

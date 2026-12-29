@@ -16,6 +16,7 @@ def _enabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(updater.DISABLE_ENV, raising=False)
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.setattr(updater, "_under_pytest", lambda: False)
+    monkeypatch.setattr(updater, "is_local_install", lambda: False)
 
 
 @pytest.mark.parametrize(
@@ -189,3 +190,22 @@ def test_check_and_update_failed_notifies_loader(tmp_path: Path, install) -> Non
     )
     assert result == "failed"
     assert events == [("start", "0.2.0"), ("stop", False, "0.2.0")]
+
+
+def test_local_install_disables_autoupdate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(updater, "is_local_install", lambda: True)
+    assert updater.update_disabled() is True
+    assert updater.should_check(now=1000.0, state_file=tmp_path / "s.json") is False
+
+
+def test_check_and_update_never_downgrades_newer_local_version(tmp_path: Path) -> None:
+    install = Mock(return_value=_proc())
+    result = updater.check_and_update(
+        current_version="0.2.0",
+        fetch_latest=lambda: "0.1.0",
+        run_install=install,
+        now=1000.0,
+        state_file=tmp_path / "s.json",
+    )
+    assert result == "current"
+    install.assert_not_called()
