@@ -42,3 +42,7 @@ gbox updates itself in the background, at most once a day. Set `GBOX_DISABLE_UPD
 ```bash
 uv run --extra dev pytest -q
 ```
+
+## License
+
+MIT. The website also uses components from [React Bits](https://github.com/DavidHDev/react-bits) (`BorderGlow`, `DotGrid`, `FuzzyText`, `Heatwave` and `LaserFlow` in `web/app`), which keep [their own license](web/app/REACT-BITS-LICENSE.md).
