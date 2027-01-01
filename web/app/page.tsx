@@ -5,6 +5,7 @@ import logo from "./gbox-logo.png";
 import Heatwave from "./Heatwave";
 import DesktopHero from "./DesktopHero";
 import BorderGlow from "./BorderGlow";
+import { CodeLine, InstallButton, InstallCommand } from "./Install";
 
 const glowSettings = {
   edgeSensitivity: 72,
@@ -85,9 +86,7 @@ export default function Page() {
               </span>
             </h1>
             <div className="actions">
-              <a className="button primary" href="#download">
-                <span aria-hidden="true">↓</span> Quick start
-              </a>
+              <InstallButton />
               <a className="button secondary" href="https://github.com/Astexlabs/gbox" target="_blank" rel="noopener noreferrer">
                 <GitHubIcon /> GitHub
               </a>
@@ -110,6 +109,9 @@ export default function Page() {
             Kaggle notebook from your terminal. gbox gives each box a clean
             name, wires SSH and Rex, and cleans up when you remove it.
           </p>
+          <BorderGlow {...glowSettings} className="code-glow install-glow" backgroundColor="#191b19">
+            <InstallCommand />
+          </BorderGlow>
         </section>
 
         <section className="section" id="transports">
@@ -151,38 +153,11 @@ export default function Page() {
           <BorderGlow {...glowSettings} className="code-glow" backgroundColor="#191b19">
           <pre className="workflow-code" id="commands">
             <code>
-              <span className="code-line">
-                <span className="code-prompt" aria-hidden="true">
-                  ${" "}
-                </span>
-                <span className="code-command">gbox</span> doctor
-              </span>
-              <span className="code-line">
-                <span className="code-prompt" aria-hidden="true">
-                  ${" "}
-                </span>
-                <span className="code-command">gbox</span> lightning spawn{" "}
-                <span className="code-option">--vcpu</span> 4
-              </span>
-              <span className="code-line">
-                <span className="code-prompt" aria-hidden="true">
-                  ${" "}
-                </span>
-                <span className="code-command">gbox</span> box ls{" "}
-                <span className="code-option">--check</span>
-              </span>
-              <span className="code-line">
-                <span className="code-prompt" aria-hidden="true">
-                  ${" "}
-                </span>
-                <span className="code-command">gbox</span> exit up my-box
-              </span>
-              <span className="code-line">
-                <span className="code-prompt" aria-hidden="true">
-                  ${" "}
-                </span>
-                <span className="code-command">gbox</span> box rm my-box
-              </span>
+              <CodeLine args="doctor" />
+              <CodeLine args="lightning spawn --vcpu 4" />
+              <CodeLine args="box ls --check" />
+              <CodeLine args="exit up my-box" />
+              <CodeLine args="box rm my-box" />
             </code>
           </pre>
           </BorderGlow>
@@ -269,25 +244,9 @@ export default function Page() {
           <BorderGlow {...glowSettings} className="code-glow" backgroundColor="#191b19">
           <pre className="workflow-code">
             <code>
-              <span className="code-line">
-                <span className="code-prompt" aria-hidden="true">
-                  ${" "}
-                </span>
-                <span className="code-command">gbox</span> doctor
-              </span>
-              <span className="code-line">
-                <span className="code-prompt" aria-hidden="true">
-                  ${" "}
-                </span>
-                <span className="code-command">gbox</span> lightning spawn{" "}
-                <span className="code-option">--vcpu</span> 4
-              </span>
-              <span className="code-line">
-                <span className="code-prompt" aria-hidden="true">
-                  ${" "}
-                </span>
-                <span className="code-command">gbox</span> box rm lightning-cpu-abc123
-              </span>
+              <CodeLine args="doctor" />
+              <CodeLine args="lightning spawn --vcpu 4" />
+              <CodeLine args="box rm lightning-cpu-abc123" />
             </code>
           </pre>
           </BorderGlow>
@@ -305,9 +264,7 @@ export default function Page() {
               <a className="button secondary" href="https://github.com/Astexlabs/gbox" target="_blank" rel="noopener noreferrer">
                 <GitHubIcon /> GitHub
               </a>
-              <a className="button primary" href="#download">
-                <span aria-hidden="true">↓</span> Quick start
-              </a>
+              <InstallButton />
             </div>
           </div>
           <div className="footer-bottom">
