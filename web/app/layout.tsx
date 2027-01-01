@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Analytics } from "@vercel/analytics/next";
 import { SpeedInsights } from "@vercel/speed-insights/next";
+import { Toaster } from "sonner";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -18,6 +19,18 @@ export default function RootLayout({
     <html lang="en">
       <body>
         {children}
+        <Toaster
+          theme="dark"
+          position="bottom-center"
+          toastOptions={{
+            style: {
+              background: "#20221e",
+              borderColor: "var(--line)",
+              color: "var(--ink)",
+              fontFamily: "inherit",
+            },
+          }}
+        />
         <Analytics />
         <SpeedInsights />
       </body>
